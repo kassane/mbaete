@@ -2,6 +2,7 @@ module mbaete.cli;
 
 import std.array : join;
 import std.getopt : getopt, GetOptException;
+import std.conv : ConvException;
 import std.string : strip;
 import std.format : format;
 
@@ -27,12 +28,15 @@ struct CliOptions
     string model;
     string baseUrl;
     string apiKey;
+    double temperature = double.nan; // unset: config, then provider default
     uint maxTurns = defaultMaxTurns;
     uint maxOutputKb = defaultMaxOutputBytes / 1024;
     long maxOutputLines = defaultMaxReadLines;
+    bool sanitizeThinking;
     FilesMode filesMode = FilesMode.sandbox;
     string[] addDirs;
     string[] addDirRo;
+    /// Task text left over after the flags; empty when running interactively.
     string[] positional;
 }
 
@@ -54,7 +58,11 @@ CliOptions parseCli(string[] args)
             "base-url", "server base URL (overrides config)", &opts.baseUrl,
             "api-key", "API key for the provider (overrides env and config)",
             &opts.apiKey,
+            "temperature", "sampling temperature (overrides config)",
+            &opts.temperature,
             "max-turns", "maximum agent loop iterations", &opts.maxTurns,
+            "sanitize-thinking", "strip leaked thinking markers from answers",
+            &opts.sanitizeThinking,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -68,6 +76,10 @@ CliOptions parseCli(string[] args)
     }
     catch (GetOptException e)
         throw new CliError(e.msg);
+    // Numeric options convert through std.conv: a bad value is a usage
+    // error, not a crash with a stack trace.
+    catch (ConvException e)
+        throw new CliError(e.msg);
 
     opts.filesMode = filesModeOf(filesRaw);
     if (opts.maxOutputLines < 0)
@@ -76,11 +88,9 @@ CliOptions parseCli(string[] args)
     return opts;
 }
 
-/+
-Pick the task from the input surface: a positional beats piped stdin;
---repl forces the interactive session; otherwise piped stdin is the task.
-Returns null for interactive, empty for a piped stream with nothing in it.
-+/
+/// Pick the task from the input surface: a positional beats piped stdin;
+/// --repl forces the interactive session; otherwise piped stdin is the task.
+/// Returns null for interactive, empty for a piped stream with nothing in it.
 string taskFromInput(const(string)[] positional, const(string) piped, bool forceRepl)
 {
     if (positional.length)
@@ -125,9 +135,11 @@ Provider and model:
   --model MODEL           model identifier (overrides env and config)
   --base-url BASE_URL     server base URL (overrides config)
   --api-key API_KEY       API key for the provider (overrides env and config)
+  --temperature N         sampling temperature (overrides config)
 
 Agent:
   --max-turns N           maximum agent loop iterations (default: 200)
+  --sanitize-thinking     strip leaked thinking markers from answers
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -147,11 +159,12 @@ Filesystem:
 version (unittest)
 {
     import std.algorithm : canFind;
+    import std.math : isNaN;
 
     @("cli defaults match the documented defaults")
     unittest
     {
-        auto o = parseCli(["mbaete"]);
+        const o = parseCli(["mbaete"]);
         assert(!o.helpRequested);
         assert(o.filesMode == FilesMode.sandbox);
         assert(o.maxTurns == defaultMaxTurns);
@@ -159,14 +172,17 @@ version (unittest)
         assert(o.maxOutputLines == defaultMaxReadLines);
         assert(o.addDirs.length == 0 && o.addDirRo.length == 0);
         assert(o.positional.length == 0);
+        assert(!o.sanitizeThinking);
+        assert(isNaN(o.temperature));
     }
 
     @("cli parses every flag")
     unittest
     {
-        auto o = parseCli(["mbaete", "--files", "all", "--max-output-kb", "10",
+        const o = parseCli(["mbaete", "--files", "all", "--max-output-kb", "10",
             "--max-output-lines", "5", "--max-turns", "7", "--model", "m1",
-            "--base-url", "http://x/v1", "--api-key", "k",
+            "--base-url", "http://x/v1", "--api-key", "k", "--temperature", "0.2",
+            "--sanitize-thinking",
             "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--add-dir-ro", "/tmp/ro"]);
         assert(o.filesMode == FilesMode.unrestricted);
         assert(o.maxOutputKb == 10);
@@ -175,6 +191,8 @@ version (unittest)
         assert(o.model == "m1");
         assert(o.baseUrl == "http://x/v1");
         assert(o.apiKey == "k");
+        assert(o.temperature == 0.2);
+        assert(o.sanitizeThinking);
         assert(o.addDirs == ["/tmp/a", "/tmp/b"]);
         assert(o.addDirRo == ["/tmp/ro"]);
     }
@@ -191,11 +209,11 @@ version (unittest)
     unittest
     {
         foreach (args; [["mbaete", "--frobnicate"], ["mbaete", "--files", "somefiles"],
-                ["mbaete", "--max-output-lines", "-1"]])
+                ["mbaete", "--max-output-lines", "-1"], ["mbaete", "--temperature", "warm"]])
         {
             try
             {
-                parseCli(args);
+                const ignored = parseCli(args);
                 assert(false, "expected CliError for " ~ args[1]);
             }
             catch (CliError)
@@ -213,19 +231,21 @@ version (unittest)
         assert(taskFromInput([], null, false) is null);
         assert(taskFromInput([], "\n", false) == "");
 
-        auto repl = parseCli(["m", "--repl"]);
+        const repl = parseCli(["m", "--repl"]);
         assert(repl.repl && !repl.helpRequested);
-        auto help = parseCli(["m", "--help"]);
+        const help = parseCli(["m", "--help"]);
         assert(help.helpRequested && !help.repl);
     }
 
     @("cli keeps positionals and answers -h")
     unittest
     {
-        auto o = parseCli(["mbaete", "fix the bug"]);
+        const o = parseCli(["mbaete", "fix the bug"]);
         assert(o.positional == ["fix the bug"]);
-        auto h = parseCli(["mbaete", "-h"]);
+        const h = parseCli(["mbaete", "-h"]);
         assert(h.helpRequested);
         assert(helpText.canFind("--files {none,some,all}"));
+        assert(helpText.canFind("--temperature N"));
+        assert(helpText.canFind("--sanitize-thinking"));
     }
 }

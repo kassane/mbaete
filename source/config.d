@@ -53,6 +53,10 @@ struct Config
     bool cache;
     string cacheDir;
     string configDir;
+    /// Full thinking-marker sanitizer on for every run.
+    bool sanitizeThinking;
+    /// Sampling temperature; NaN leaves the provider default in place.
+    double temperature = double.nan;
 }
 
 /// Load the global config.toml plus the project mbaete.toml; project keys win.
@@ -84,6 +88,12 @@ Config loadConfig(scope const(string) baseDir)
             case "cache_dir":
                 cfg.cacheDir = textValue(key, value);
                 break;
+            case "sanitize_thinking":
+                cfg.sanitizeThinking = boolValue(key, value);
+                break;
+            case "temperature":
+                cfg.temperature = numValue(key, value);
+                break;
             default:
                 break;
             }
@@ -111,9 +121,18 @@ private bool boolValue(scope const(string) key, ref const TOMLValue value)
     return value.boolean;
 }
 
+private double numValue(scope const(string) key, ref const TOMLValue value)
+{
+    if (value.type == TOML_TYPE.FLOAT)
+        return value.floating;
+    enforce(value.type == TOML_TYPE.INTEGER, format("%s: expected a number", key));
+    return value.integer;
+}
+
 version (unittest)
 {
     import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.math : isNaN;
     import std.uuid : randomUUID;
 
     /// Fresh scratch dir per test: tests share tempDir() and unittests run
@@ -128,7 +147,7 @@ version (unittest)
     @("global config dir honors XDG_CONFIG_HOME")
     unittest
     {
-        auto old = environment.get(xdgConfigEnv);
+        const old = environment.get(xdgConfigEnv);
         scope (exit)
             environment[xdgConfigEnv] = old;
         environment[xdgConfigEnv] = "/xdgroot";
@@ -141,7 +160,7 @@ version (unittest)
         auto tmp = scratchDir();
         scope (exit)
             rmdirRecurse(tmp);
-        auto old = environment.get(xdgConfigEnv);
+        const old = environment.get(xdgConfigEnv);
         scope (exit)
             environment[xdgConfigEnv] = old;
         environment[xdgConfigEnv] = buildPath(tmp, "xdg");
@@ -157,6 +176,29 @@ version (unittest)
         assert(cfg.baseUrl == "http://global/v1");
         assert(cfg.cache);
         assert(cfg.configDir == buildPath(tmp, "xdg", "mbaete"));
+    }
+
+    @("config reads sanitize_thinking and temperature")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "sanitize_thinking = true\n" ~ "temperature = 0.2\n");
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.sanitizeThinking);
+        assert(cfg.temperature == 0.2);
+        // absent keys stay unset, so the provider default survives
+        const bare = loadConfig(tmp);
+        assert(!bare.sanitizeThinking);
+        assert(isNaN(bare.temperature));
     }
 
     @("findProjectRoot walks to ancestor with .git")
@@ -178,7 +220,7 @@ version (unittest)
         auto tmp = scratchDir();
         scope (exit)
             rmdirRecurse(tmp);
-        auto old = environment.get(xdgConfigEnv);
+        const old = environment.get(xdgConfigEnv);
         scope (exit)
             environment[xdgConfigEnv] = old;
         environment[xdgConfigEnv] = buildPath(tmp, "xdg");

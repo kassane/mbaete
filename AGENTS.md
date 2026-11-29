@@ -33,6 +33,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 
 ## Port map
 - `agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; context assembly TBD in `source/agent.d` when prompt/state land)
+- `tool_call_repair.py` storm breaker -> `source/loopguard.d` (`LoopGuard`: window 6, third identical call suppressed, canonical args, mutating tools evict read-only entries; one guard per user request)
+- assistant content sanitizer (`_sanitize_assistant_content` + leaked-head strips) -> `source/sanitize.d` (light head pass always on; full pass behind `--sanitize-thinking` / `sanitize_thinking`)
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
 - CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants

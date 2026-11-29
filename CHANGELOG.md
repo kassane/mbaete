@@ -31,7 +31,7 @@ Built and tested, not yet wired:
 - Token counting (`source/tokens.d`): byte-count fallback encoder; no
   caller yet, so context assembly has no budget.
 
-Tests: `dub test` runs 7 modules. `dub build` needs LDC, dub and sqlite3
+Tests: `dub test` runs 10 modules. `dub build` needs LDC, dub and sqlite3
 dev headers.
 
 ## 0.0.1 (unreleased, session)
@@ -58,3 +58,22 @@ dev headers.
   when no answer came back (turn cap or request error).
 - Fixed `--repl` being wired to the help flag: it printed the usage text
   instead of selecting the interactive mode.
+
+## 0.0.1 (unreleased, loop guard and sanitizer)
+
+- Repeat-loop guard (`source/loopguard.d`): the third identical call in
+  one user request comes back as an error tool result instead of running,
+  so a model stuck re-reading the same file spends one turn, not twenty.
+  Window of 6 entries; identical means same tool name plus canonical
+  argument JSON, so key order and whitespace do not slip past. Write and
+  edit calls evict the read-only entries sharing their arguments.
+- Thinking-marker sanitizer (`source/sanitize.d`): a light pass is always
+  on and strips a leaked reasoning head or chat channel marker at the
+  very start of content; `--sanitize-thinking` (or `sanitize_thinking` in
+  config) also drops whole think blocks, standalone tag lines, and
+  tokenizer special tokens anywhere in the answer.
+- `--temperature N` and `temperature` in config override the provider
+  default of 0.7; the flag wins over config. Low values suit tool-call
+  JSON.
+- Bad numeric flags now report a usage error instead of crashing with a
+  stack trace.

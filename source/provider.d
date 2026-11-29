@@ -1,5 +1,6 @@
 module mbaete.provider;
 
+import std.math : isNaN;
 import std.net.curl : post, HTTP;
 import core.time : minutes;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
@@ -51,7 +52,7 @@ struct Provider
     uint maxTokens = defaultMaxTokens;
     double temperature = defaultTemperature;
 
-    /// Empty overrides fall back to env vars, then local defaults. idup
+    /// Empty overrides fall back to env vars, then local defaults; idup
     /// stores immutable copies that legally escape the scope parameters.
     this(scope const(string) model, scope const(string) baseUrl, scope const(string) key)
     {
@@ -80,6 +81,23 @@ struct Provider
         auto value = parseJSON(post(apiBase ~ completionPath, toJSON(request), http));
         return parseReply(value);
     }
+}
+
+/// Flag beats config; the built-in default survives when neither is set.
+/// NaN marks "unset" on both inputs.
+double pickTemperature(double flag, double configValue)
+{
+    if (!isNaN(flag))
+        return flag;
+    if (!isNaN(configValue))
+        return configValue;
+    return defaultTemperature;
+}
+
+/// Either source turns the aggressive sanitizer on.
+bool pickSanitize(bool flag, bool configValue)
+{
+    return flag || configValue;
 }
 
 /// Optional field lookup: null when absent, so absent keys read as
@@ -153,6 +171,16 @@ version (unittest)
         assert(r2.toolCalls[0].name == "read_file");
         assert(r2.toolCalls[0].arguments == `{"file_path":"a.txt"}`);
         assert(r2.toolCalls[1].name == "grep");
+    }
+
+    @("sampling settings resolve flag over config over default")
+    unittest
+    {
+        assert(pickTemperature(0.2, 0.5) == 0.2);
+        assert(pickTemperature(double.nan, 0.5) == 0.5);
+        assert(pickTemperature(double.nan, double.nan) == defaultTemperature);
+        assert(pickSanitize(true, false) && pickSanitize(false, true));
+        assert(!pickSanitize(false, false));
     }
 
     @("parseReply tolerates a null content with no tool calls")

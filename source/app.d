@@ -9,7 +9,9 @@ import std.string : indexOf, strip;
 import openai;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
+import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.provider;
+import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.session : appendHistory, formatContinuePrompt, loadContinue, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
 
@@ -47,6 +49,10 @@ int main(string[] args)
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
     auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl : cfg.baseUrl,
         opts.apiKey.length ? opts.apiKey : cfg.apiKey);
+    provider.temperature = pickTemperature(opts.temperature, cfg.temperature);
+    // Either source turns the aggressive sanitizer on; the light head pass
+    // always runs inside runTurns.
+    const cleanThinking = pickSanitize(opts.sanitizeThinking, cfg.sanitizeThinking);
     auto schemas = toolSchemas(opts.maxOutputLines);
     auto ctx = ToolContext(findProjectRoot(getcwd()), opts.filesMode);
     ctx.maxOutputBytes = cast(size_t) opts.maxOutputKb * 1024;
@@ -67,7 +73,8 @@ int main(string[] args)
     ChatMessage[] messages = [systemChatMessage(systemText)];
 
     if (task !is null)
-        return runTask(task, provider, messages, schemas, ctx, opts.maxTurns);
+        return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
+            TurnView(stderr, "", cleanThinking));
 
     writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
 
@@ -91,7 +98,7 @@ int main(string[] args)
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
-                opts.maxTurns, stdout, echoPrefix);
+                opts.maxTurns, TurnView(stdout, echoPrefix, cleanThinking));
             if (answer.length)
             {
                 writeln("model> ", answer);
@@ -106,24 +113,33 @@ int main(string[] args)
 }
 
 /++
-Drive the model until it answers without tool calls or the turn cap hits.
-Every requested tool runs through dispatch, and both the assistant turn
-and each tool result land in the history the next request sends. Progress
-goes to `progress` (echoPrefix prefixes intermediate text); the final
-answer is returned unprinted, or empty when the cap hit first.
+Where a run reports progress, how model text is echoed, and whether the
+aggressive sanitizer runs. Bundled so runTurns takes one typed argument
+instead of three positional ones that say nothing at the call site.
 +/
+struct TurnView
+{
+    /// Where tool and intermediate lines go (stderr in task mode).
+    File progress;
+    /// Prefix on echoed model text; empty in task mode.
+    string echoPrefix;
+    /// Run the full sanitizer instead of the light head pass.
+    bool cleanThinking;
+}
+
 /++
 One-shot run: progress (tool lines, intermediate text, errors) goes to
 stderr and only the final answer reaches stdout, so the result pipes
 cleanly into other commands. Exits 1 when no answer came back.
 +/
 private int runTask(const(string) task, ref Provider provider,
-    ref ChatMessage[] messages, JSONValue schemas, const ToolContext ctx, uint maxTurns)
+    ref ChatMessage[] messages, JSONValue schemas, const ToolContext ctx,
+    uint maxTurns, TurnView view)
 {
     messages ~= userChatMessage(task);
     string answer;
     try
-        answer = runTurns(provider, messages, schemas, ctx, maxTurns, stderr, "");
+        answer = runTurns(provider, messages, schemas, ctx, maxTurns, view);
     catch (Exception e)
     {
         stderr.writeln("error: ", e.msg);
@@ -139,13 +155,26 @@ private int runTask(const(string) task, ref Provider provider,
     return 0;
 }
 
+/++
+Drive the model until it answers without tool calls or the turn cap hits.
+Assistant text is sanitized on the way in, so neither history nor the
+printed answer carries leaked markers. Every requested tool runs through
+dispatch, and both the assistant turn and each tool result land in the
+history the next request sends. A repeat-loop guard spans this request
+only: the third identical call comes back as an error result instead of
+running. Progress goes to view.progress (view.echoPrefix prefixes
+intermediate text); the final answer is returned unprinted, or empty when
+the cap hit first.
++/
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
-    JSONValue schemas, const ToolContext ctx, uint maxTurns,
-    File progress, const(string) echoPrefix)
+    JSONValue schemas, const ToolContext ctx, uint maxTurns, TurnView view)
 {
+    LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
         auto reply = provider.chat(messages, schemas);
+        reply.content = view.cleanThinking ? sanitizeThinking(reply.content)
+            : stripLeakedHeads(reply.content);
 
         if (reply.toolCalls.length == 0)
         {
@@ -154,7 +183,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         }
 
         if (reply.content.length)
-            progress.writeln(echoPrefix, reply.content);
+            view.progress.writeln(view.echoPrefix, reply.content);
 
         ChatMessage assistant;
         assistant.role = "assistant";
@@ -166,12 +195,14 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
 
         foreach (call; reply.toolCalls)
         {
-            auto result = runTool(call, ctx);
-            progress.writeln("tool> ", call.name, ":", previewOf(result));
+            const verdict = guard.inspect(call.name, call.arguments,
+                isMutatingTool(call.name));
+            auto result = verdict.suppress ? verdict.reason : runTool(call, ctx);
+            view.progress.writeln("tool> ", call.name, ":", previewOf(result));
             messages ~= toolChatMessage(call.name, result, call.id);
         }
     }
-    progress.writeln("error: stopped after ", maxTurns, " turns with tool calls");
+    view.progress.writeln("error: stopped after ", maxTurns, " turns with tool calls");
     return "";
 }
 
