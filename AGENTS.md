@@ -1,10 +1,13 @@
 # mbaete
 
-D port of Swival, the vendored Python coding agent. Core-loop parity first: agent loop, provider client, tools, edit, session/context, config, REPL. Defer a2a/acp servers, MCP client, audit, metaskills, sandbox runtimes, secret encryption.
+D port of the vendored Python coding agent (clone under `vendor/`, never named in
+sources, docs or comments). Core-loop parity first: agent loop, provider client, tools, edit, session/context, config, REPL. Defer a2a/acp servers, MCP client, audit, metaskills, sandbox runtimes, secret encryption.
 
 ## Reference (read-only)
-- `vendor/swival/` is a gitignored upstream clone: never edit it, never run its Makefile or pytest as project commands.
-- Behavior is defined by `vendor/swival/docs.md/` (30 files), `ChangeLog.md` (history), and `swival/agent.py` (15.7k LOC, the loop).
+- The reference implementation is a gitignored clone under `vendor/`: never edit it,
+  never run its Makefile or pytest as project commands.
+- Behavior is defined by the clone's `docs.md/` (30 files), its `ChangeLog.md`, and
+  `agent.py` (15.7k LOC, the loop).
 - Runtime state lives in `.mbaete/` (cache.db SQLite, continue.md, repl_history): gitignored, not source.
 
 ## Toolchain
@@ -29,14 +32,14 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - openai-d caveat (verified): its response deserialization is strict (mir-ion requires `usage.prompt_tokens_details.audio_tokens`), so llama-swap replies fail `chatCompletion`. Keep its `ChatMessage`/`chatCompletionRequest` structs but POST directly with `std.net.curl` (`HTTP()`: a bare `HTTP http;` has a null handle; `post(url, body, http)`; `HTTP.Method.post` nested; `addRequestHeader`) and parse `choices[0].message.content` with `std.json`. Serialize requests with `mir.ser.json.serializeJson` (mir-core 1.7.4 has no `mir.json`). Default model `qwen3.6-35b-a3b` over `OPENAI_API_BASE=http://127.0.0.1:8080/v1`; llama-swap lists `bonsai-2-27b` first but its server fails to start.
 
 ## Port map
-- `swival/agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; context assembly TBD in `source/agent.d` when prompt/state land)
+- `agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; context assembly TBD in `source/agent.d` when prompt/state land)
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
-- `swival/tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
-- CLI flags per `swival --help`: `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
-- `swival/session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (done, not yet consulted by the loop)
-- `swival/config.py` (XDG_CONFIG_HOME, `.swival/`) -> `source/config.d`
-- `swival/fmt.py` + `repl_ui.py` -> `source/ui.d`
-- `swival/tokens.py` tiktoken -> no D port; vendor cl100k data or reuse the fallback heuristic in tokens.py
+- `tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
+- CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
+- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (done, not yet consulted by the loop)
+- `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
+- `fmt.py` + `repl_ui.py` -> `source/ui.d`
+- `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there
 - Deferred: `a2a_*`, `acp_server`, `mcp_client`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
 - Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)
 
@@ -50,7 +53,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - GC tuning is runtime: `--DRT-gcopt=minPoolSize:16 profile:1` (see dunjs docs/gc-tuning.md).
 
 ## License
-mbaete is Apache-2.0, Swival is MIT; compatible, but keep MIT attribution where code is ported verbatim.
+mbaete is Apache-2.0; the vendored reference is MIT (compatible). Keep the reference's
+MIT attribution wherever code is ported verbatim (NOTICE/LICENSE when they land).
 
 ## Extra references
 - bounded-array gist (nogc fixed-capacity buffer, MIT): https://gist.github.com/kassane/ff9b05c2a5b3fa7d8a6ae30881dac08a. Vendor `source/bounded_array.d` when REPL history/session slicing lands (needs drop-oldest eviction, which the raw type lacks).

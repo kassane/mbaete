@@ -7,7 +7,7 @@ import std.stdio;
 import std.file : getcwd;
 import std.string : indexOf, strip;
 import openai;
-import mbaete.cli : CliError, CliOptions, helpText, parseCli;
+import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.provider;
 import mbaete.session : appendHistory, formatContinuePrompt, loadContinue, writeContinue;
@@ -15,6 +15,8 @@ import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchema
 
 enum systemPrompt = "You are AI-assistant, a terse CLI coding assistant.";
 enum resultPreviewChars = 200;
+/// REPL prompt prefix for model text; task mode uses none.
+enum echoPrefix = "model> ";
 
 int main(string[] args)
 {
@@ -32,6 +34,14 @@ int main(string[] args)
         writeln(helpText);
         return 0;
     }
+
+    // Input surface first: piped stdin is the task unless --repl asks
+    // for the interactive session. An empty stream exits before any
+    // state (config, continue file) is touched.
+    auto piped = opts.repl || stdinIsTty() ? null : readStdinTask();
+    auto task = taskFromInput(opts.positional, piped, opts.repl);
+    if (task !is null && !task.length)
+        return 0;
 
     auto cfg = loadConfig(getcwd());
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
@@ -55,6 +65,10 @@ int main(string[] args)
     auto systemText = resume.length
         ? systemPrompt ~ "\n\n" ~ formatContinuePrompt(resume) : systemPrompt;
     ChatMessage[] messages = [systemChatMessage(systemText)];
+
+    if (task !is null)
+        return runTask(task, provider, messages, schemas, ctx, opts.maxTurns);
+
     writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
 
     while (true)
@@ -76,9 +90,13 @@ int main(string[] args)
         messages ~= userChatMessage(question);
         try
         {
-            auto answer = runTurns(provider, messages, schemas, ctx, opts.maxTurns);
+            auto answer = runTurns(provider, messages, schemas, ctx,
+                opts.maxTurns, stdout, echoPrefix);
             if (answer.length)
+            {
+                writeln("model> ", answer);
                 appendHistory(ctx.baseDir, question, answer);
+            }
             else
                 writeContinue(ctx.baseDir, messages); // turn cap: no answer
         }
@@ -90,11 +108,40 @@ int main(string[] args)
 /++
 Drive the model until it answers without tool calls or the turn cap hits.
 Every requested tool runs through dispatch, and both the assistant turn
-and each tool result land in the history the next request sends. Returns
-the final answer, or empty when the cap hit first.
+and each tool result land in the history the next request sends. Progress
+goes to `progress` (echoPrefix prefixes intermediate text); the final
+answer is returned unprinted, or empty when the cap hit first.
 +/
+/++
+One-shot run: progress (tool lines, intermediate text, errors) goes to
+stderr and only the final answer reaches stdout, so the result pipes
+cleanly into other commands. Exits 1 when no answer came back.
++/
+private int runTask(const(string) task, ref Provider provider,
+    ref ChatMessage[] messages, JSONValue schemas, const ToolContext ctx, uint maxTurns)
+{
+    messages ~= userChatMessage(task);
+    string answer;
+    try
+        answer = runTurns(provider, messages, schemas, ctx, maxTurns, stderr, "");
+    catch (Exception e)
+    {
+        stderr.writeln("error: ", e.msg);
+        return 1;
+    }
+    if (!answer.length)
+    {
+        writeContinue(ctx.baseDir, messages);
+        return 1;
+    }
+    appendHistory(ctx.baseDir, task, answer);
+    writeln(answer);
+    return 0;
+}
+
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
-    JSONValue schemas, const ToolContext ctx, uint maxTurns)
+    JSONValue schemas, const ToolContext ctx, uint maxTurns,
+    File progress, const(string) echoPrefix)
 {
     foreach (turn; 0 .. maxTurns)
     {
@@ -102,13 +149,12 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
 
         if (reply.toolCalls.length == 0)
         {
-            writeln("model> ", reply.content);
             messages ~= assistantChatMessage(reply.content);
-            return reply.content;
+            return reply.content; // caller prints, per its stream
         }
 
         if (reply.content.length)
-            writeln("model> ", reply.content);
+            progress.writeln(echoPrefix, reply.content);
 
         ChatMessage assistant;
         assistant.role = "assistant";
@@ -121,11 +167,11 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         foreach (call; reply.toolCalls)
         {
             auto result = runTool(call, ctx);
-            writeln("tool> ", call.name, ":", previewOf(result));
+            progress.writeln("tool> ", call.name, ":", previewOf(result));
             messages ~= toolChatMessage(call.name, result, call.id);
         }
     }
-    writeln("error: stopped after ", maxTurns, " turns with tool calls");
+    progress.writeln("error: stopped after ", maxTurns, " turns with tool calls");
     return "";
 }
 
@@ -144,6 +190,38 @@ private string runTool(const ToolCall call, const ToolContext ctx)
             return format("error: tool arguments are not valid JSON: %s", e.msg);
     }
     return dispatch(call.name, args, ctx, call.id);
+}
+
+version (Posix)
+{
+    import core.sys.posix.unistd : STDIN_FILENO, isatty;
+
+    /// Piped stdin means "the task comes from it"; a terminal means REPL.
+    private bool stdinIsTty()
+    {
+        return isatty(STDIN_FILENO) != 0;
+    }
+}
+else
+{
+    private bool stdinIsTty()
+    {
+        return true;
+    }
+}
+
+/// Whole stdin as one task text; empty when nothing was piped.
+private string readStdinTask()
+{
+    string all = "";
+    while (true)
+    {
+        auto line = readln();
+        if (line is null)
+            break;
+        all ~= line;
+    }
+    return all;
 }
 
 /// First line of a tool result, clipped: enough to follow the run in the

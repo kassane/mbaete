@@ -1,6 +1,8 @@
 module mbaete.cli;
 
+import std.array : join;
 import std.getopt : getopt, GetOptException;
+import std.string : strip;
 import std.format : format;
 
 import mbaete.tools : FilesMode, defaultMaxOutputBytes, defaultMaxReadLines;
@@ -21,6 +23,7 @@ class CliError : Exception
 struct CliOptions
 {
     bool helpRequested;
+    bool repl;
     string model;
     string baseUrl;
     string apiKey;
@@ -61,7 +64,7 @@ CliOptions parseCli(string[] args)
             &opts.addDirs,
             "add-dir-ro", "grant read-only access to an extra directory (repeatable)",
             &opts.addDirRo,
-            "repl", "start an interactive session (the default)", &opts.helpRequested);
+            "repl", "start an interactive session (the default)", &opts.repl);
     }
     catch (GetOptException e)
         throw new CliError(e.msg);
@@ -71,6 +74,20 @@ CliOptions parseCli(string[] args)
         throw new CliError("--max-output-lines must not be negative");
     opts.positional = rest[1 .. $];
     return opts;
+}
+
+/+
+Pick the task from the input surface: a positional beats piped stdin;
+--repl forces the interactive session; otherwise piped stdin is the task.
+Returns null for interactive, empty for a piped stream with nothing in it.
++/
+string taskFromInput(const(string)[] positional, const(string) piped, bool forceRepl)
+{
+    if (positional.length)
+        return join(positional, " ").strip;
+    if (forceRepl || piped is null)
+        return null;
+    return piped.strip;
 }
 
 /// Map the --files vocabulary onto the tool sandbox modes.
@@ -90,9 +107,13 @@ private FilesMode filesModeOf(const(string) raw)
 }
 
 /// The -h text: only the flags this build honours.
-enum helpText = `usage: mbaete [options]
+enum helpText = `usage: mbaete [options] [task]
+       mbaete [options] < task.md
 
 A CLI coding agent with tool-calling and sandboxed file access.
+Pass a task as a positional argument, pipe it on stdin, or omit it on
+a terminal to start an interactive session. Task mode sends progress to
+stderr and prints only the final answer on stdout.
 
 General:
   -h, --help              show this help message and exit
@@ -181,6 +202,21 @@ version (unittest)
             {
             }
         }
+    }
+
+    @("task input: positional wins, --repl forces interactive")
+    unittest
+    {
+        assert(taskFromInput(["fix", "the bug"], "piped", false) == "fix the bug");
+        assert(taskFromInput([], "  piped task  ", false) == "piped task");
+        assert(taskFromInput([], "piped", true) is null);
+        assert(taskFromInput([], null, false) is null);
+        assert(taskFromInput([], "\n", false) == "");
+
+        auto repl = parseCli(["m", "--repl"]);
+        assert(repl.repl && !repl.helpRequested);
+        auto help = parseCli(["m", "--help"]);
+        assert(help.helpRequested && !help.repl);
     }
 
     @("cli keeps positionals and answers -h")

@@ -46,3 +46,15 @@ dev headers.
 - Skipped for now: fcntl locks (single-threaded REPL), the LLM rewrite
   of continue.md, and its checklist/snapshot/goal sections until those
   tools land.
+
+## 0.0.1 (unreleased, task mode)
+
+- One-shot task mode: a positional argument or piped stdin runs a single
+  task and exits (positional wins, `--repl` forces the interactive
+  session, a piped empty stream exits before touching any state).
+  Following the convention of other coding CLIs, progress goes to stderr
+  and only the final answer reaches stdout, so the result pipes into
+  other commands: `mbaete "summarize this repo" > notes.md`. Exit code 1
+  when no answer came back (turn cap or request error).
+- Fixed `--repl` being wired to the help flag: it printed the usage text
+  instead of selecting the interactive mode.
