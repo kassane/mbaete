@@ -5,11 +5,12 @@ import std.json : JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
 import std.file : getcwd;
-import std.string : indexOf;
+import std.string : indexOf, strip;
 import openai;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.provider;
+import mbaete.session : appendHistory, formatContinuePrompt, loadContinue, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
 
 enum systemPrompt = "You are AI-assistant, a terse CLI coding assistant.";
@@ -48,7 +49,12 @@ int main(string[] args)
     }
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
-    ChatMessage[] messages = [systemChatMessage(systemPrompt)];
+    // A continue file from a previous run loads once and is deleted, so
+    // its state rides in the system prompt for this session only.
+    auto resume = loadContinue(ctx.baseDir);
+    auto systemText = resume.length
+        ? systemPrompt ~ "\n\n" ~ formatContinuePrompt(resume) : systemPrompt;
+    ChatMessage[] messages = [systemChatMessage(systemText)];
     writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
 
     while (true)
@@ -57,11 +63,25 @@ int main(string[] args)
         stdout.flush();
         auto line = readln();
         if (line is null || line.length == 0)
+        {
+            // Exit carries the session state into the next start.
+            if (messages.length > 1)
+                writeContinue(ctx.baseDir, messages);
             return 0;
+        }
+        auto question = line.strip;
+        if (!question.length)
+            continue;
 
-        messages ~= userChatMessage(line);
+        messages ~= userChatMessage(question);
         try
-            runTurns(provider, messages, schemas, ctx, opts.maxTurns);
+        {
+            auto answer = runTurns(provider, messages, schemas, ctx, opts.maxTurns);
+            if (answer.length)
+                appendHistory(ctx.baseDir, question, answer);
+            else
+                writeContinue(ctx.baseDir, messages); // turn cap: no answer
+        }
         catch (Exception e)
             writeln("error: ", e.msg);
     }
@@ -70,9 +90,10 @@ int main(string[] args)
 /++
 Drive the model until it answers without tool calls or the turn cap hits.
 Every requested tool runs through dispatch, and both the assistant turn
-and each tool result land in the history the next request sends.
+and each tool result land in the history the next request sends. Returns
+the final answer, or empty when the cap hit first.
 +/
-private void runTurns(ref Provider provider, ref ChatMessage[] messages,
+private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     JSONValue schemas, const ToolContext ctx, uint maxTurns)
 {
     foreach (turn; 0 .. maxTurns)
@@ -83,7 +104,7 @@ private void runTurns(ref Provider provider, ref ChatMessage[] messages,
         {
             writeln("model> ", reply.content);
             messages ~= assistantChatMessage(reply.content);
-            return;
+            return reply.content;
         }
 
         if (reply.content.length)
@@ -105,6 +126,7 @@ private void runTurns(ref Provider provider, ref ChatMessage[] messages,
         }
     }
     writeln("error: stopped after ", maxTurns, " turns with tool calls");
+    return "";
 }
 
 /// Dispatch one call. Malformed argument JSON becomes an error result the

@@ -33,7 +33,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `swival/tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
 - CLI flags per `swival --help`: `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
-- `swival/session.py` + SQLite cache -> `source/session.d`
+- `swival/session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (done, not yet consulted by the loop)
 - `swival/config.py` (XDG_CONFIG_HOME, `.swival/`) -> `source/config.d`
 - `swival/fmt.py` + `repl_ui.py` -> `source/ui.d`
 - `swival/tokens.py` tiktoken -> no D port; vendor cl100k data or reuse the fallback heuristic in tokens.py

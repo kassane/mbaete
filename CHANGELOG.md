@@ -33,3 +33,16 @@ Built and tested, not yet wired:
 
 Tests: `dub test` runs 7 modules. `dub build` needs LDC, dub and sqlite3
 dev headers.
+
+## 0.0.1 (unreleased, session)
+
+- Session persistence (`source/session.d`): every answer appends a
+  timestamped entry to `.mbaete/HISTORY.md`, oldest entries trimmed
+  past 500KB. On exit (or a `--max-turns` stop with no answer) the loop
+  writes `.mbaete/continue.md` with the last task, the original task,
+  and the recent tool activity; the next start loads it into the system
+  prompt and deletes it, capped at 4,000 characters, with a warning when
+  the file is over 24h old.
+- Skipped for now: fcntl locks (single-threaded REPL), the LLM rewrite
+  of continue.md, and its checklist/snapshot/goal sections until those
+  tools land.
