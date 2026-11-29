@@ -1,0 +1,2208 @@
+module mbaete.tools;
+
+import std.algorithm : any, sort;
+import std.array : join, replace, split;
+import std.conv : to;
+import std.ascii : isAlpha, isHexDigit;
+import std.datetime : Clock, UTC;
+import std.digest : LetterCase, toHexString;
+import std.digest.sha : sha256Of;
+import std.file : DirEntry, FileException, SpanMode, append, dirEntries, exists,
+    getcwd, isDir, isFile, isSymlink, mkdirRecurse, read, readLink, rename,
+    rmdirRecurse, write;
+import std.format : format;
+import std.json : JSONException, JSONType, JSONValue, toJSON;
+import std.path : baseName, buildNormalizedPath, buildPath, dirName,
+    globMatch, isAbsolute, relativePath;
+import std.process : environment;
+import std.regex : Regex, matchFirst, regex;
+import std.stdio : File, KeepTerminator;
+import std.string : indexOf, lastIndexOf, startsWith, strip, toLower;
+import std.utf : validate;
+import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
+import mbaete.edit : EditError, replaceContent, splitTextLines;
+
+/++
+Tool implementations behind the agent loop: path resolution inside the
+workspace, file reads/writes with checksum guards, the trash, glops and
+regex search, plus the dispatch switch and the schemas advertised to the
+model. Refusals come back as `error: ...` strings, never exceptions.
++/
+
+enum defaultMaxOutputBytes = 50 * 1024;
+enum defaultMaxReadLines = 2000;
+enum maxLineLength = 2000;
+enum binaryCheckBytes = 8 * 1024;
+enum checkSumHexLen = 8;
+enum maxListResults = 100;
+enum maxListWalkEntries = 20_000;
+enum maxGrepMatches = 100;
+enum maxGrepFiles = 20_000;
+enum maxGrepContextLines = 100;
+enum maxGrepLineChars = 8 * 1024 * 1024;
+
+enum trashMaxAgeSeconds = 7 * 24 * 3600;
+enum trashMaxBytes = 50 * 1024 * 1024;
+enum trashDirName = "trash";
+enum trashIndexName = "index.jsonl";
+enum memoryRelPath = "memory/MEMORY.md";
+enum historyRelPath = "HISTORY.md";
+enum defaultReadPath = ".";
+
+/// Which files a tool call may touch.
+enum FilesMode
+{
+    unrestricted, /// only the filesystem root itself is blocked
+    sandbox, /// base directory plus explicitly granted extra roots
+    runtime, /// .mbaete/ only
+}
+
+/// Everything a tool call needs beyond its arguments: where paths resolve
+/// against and which roots are reachable.
+struct ToolContext
+{
+    string baseDir;
+    FilesMode mode = FilesMode.sandbox;
+    string[] extraReadRoots;
+    string[] extraWriteRoots;
+    /// Byte cap per tool result; --max-output-kb sets it.
+    size_t maxOutputBytes = defaultMaxOutputBytes;
+    /// Default read_file line window; --max-output-lines sets it.
+    long maxReadLines = defaultMaxReadLines;
+}
+
+/// Path escape or bad path argument; rendered as `error: <msg>` by callers.
+class PathError : Exception
+{
+    this(string msg)
+    {
+        super(msg);
+    }
+}
+
+/// Project config files the agent must never touch (case-insensitive,
+/// since macOS and Windows filesystems are).
+private bool isProtectedConfig(const(string) resolved)
+{
+    auto name = baseName(resolved).toLower;
+    return name == projectConfigFileName || name == "mcp.json";
+}
+
+/// SHA-256 hex, first 8 chars: the checksum trailer read_file, write_file
+/// and edit_file pass around.
+string checksumOf(const(ubyte)[] data)
+{
+    return sha256Of(data).toHexString!(LetterCase.lower)[0 .. checkSumHexLen].idup;
+}
+
+/// std.file.read returns void[]; the cast to bytes is trusted because the
+/// slice length comes from the allocator, not from user data.
+private ubyte[] readBytes(const(string) path) @trusted
+{
+    return cast(ubyte[]) read(path);
+}
+
+/// Checksum of a file on disk, empty when it cannot be read.
+private string computeChecksum(const(string) path)
+{
+    try
+        return checksumOf(readBytes(path));
+    catch (Exception)
+        return null;
+}
+
+/// Display clip for long lines: cut to the cap and state what is missing,
+/// so a model cannot take the visible prefix for the whole line.
+string clipLine(const(char)[] line)
+{
+    size_t chars;
+    try
+        chars = countChars(line);
+    catch (Exception)
+        chars = line.length;
+    if (chars <= maxLineLength)
+        return line.idup;
+    auto head = takeChars(line, maxLineLength);
+    auto omitted = chars - maxLineLength;
+    return head ~ format(" [+%s char%s]", omitted, omitted == 1 ? "" : "s");
+}
+
+private size_t countChars(const(char)[] s)
+{
+    size_t i = 0;
+    size_t n = 0;
+    while (i < s.length)
+    {
+        auto j = i;
+        try
+        {
+            import std.utf : decode;
+
+            decode(s, j);
+        }
+        catch (Exception)
+            j = i + 1;
+        i = j;
+        ++n;
+    }
+    return n;
+}
+
+private string takeChars(const(char)[] s, size_t n)
+{
+    size_t i = 0;
+    size_t taken = 0;
+    while (i < s.length && taken < n)
+    {
+        auto j = i;
+        try
+        {
+            import std.utf : decode;
+
+            decode(s, j);
+        }
+        catch (Exception)
+            j = i + 1;
+        i = j;
+        ++taken;
+    }
+    return s[0 .. i].idup;
+}
+
+/// Expand a leading `~` to $HOME; `~user` syntax is refused.
+string expandTilde(const(string) raw)
+{
+    if (!raw.startsWith("~"))
+        return raw.idup;
+    if (raw == "~" || raw.startsWith("~/"))
+    {
+        auto home = environment.get(homeEnv);
+        if (!home.length)
+            throw new PathError(format("cannot expand %s: %s is not set", raw, homeEnv));
+        return raw == "~" ? home.idup : buildPath(home, raw[2 .. $]);
+    }
+    throw new PathError(format(
+            "Path '%s' uses ~user syntax, which is not supported. Use an absolute path instead.",
+            raw));
+}
+
+private string realpathTrusted(const(char)[] path) @trusted
+{
+    import core.stdc.stdlib : free;
+    import core.stdc.string : strlen;
+    import core.sys.posix.stdlib : realpath;
+    import std.string : toStringz;
+
+    auto p = realpath(path.toStringz, null);
+    if (p is null)
+        return null;
+    scope (exit)
+        free(p);
+    return p[0 .. strlen(p)].idup;
+}
+
+/// Resolve symlinks plus "." and ".." for the longest existing prefix,
+/// then append the missing tail: non-strict realpath, so files about to be
+/// created resolve like files that already exist.
+string realPathOf(const(string) path)
+{
+    auto normalized = buildNormalizedPath(path);
+    auto full = realpathTrusted(normalized);
+    if (full.length)
+        return full;
+    auto dir = dirName(normalized);
+    if (dir == normalized)
+        return normalized;
+    return buildNormalizedPath(buildPath(realPathOf(dir), baseName(normalized)));
+}
+
+/// Path containment at a component boundary: "/baseball" is not inside "/base".
+private bool within(const(string) path, const(string) root)
+{
+    if (path == root)
+        return true;
+    if (root == "/")
+        return path.startsWith("/");
+    return path.startsWith(root ~ "/");
+}
+
+/++
+Resolve a tool path and prove it stays inside the allowed roots. Symlinks
+are followed for both the path and the roots, so a link cannot smuggle a
+call outside the sandbox. Throws PathError with the model-facing message.
++/
+string safeResolve(const(string) filePath, const(string) baseDir,
+    FilesMode mode = FilesMode.sandbox,
+    const(string)[] extraReadRoots = null,
+    const(string)[] extraWriteRoots = null)
+{
+    auto base = realPathOf(baseDir);
+    auto expanded = expandTilde(filePath);
+    auto resolved = isAbsolute(expanded)
+        ? realPathOf(expanded) : realPathOf(buildPath(base, expanded));
+
+    final switch (mode)
+    {
+    case FilesMode.unrestricted:
+        if (resolved == "/")
+            throw new PathError(format(
+                    "Path '%s' resolves to the filesystem root, which is not allowed even in unrestricted mode",
+                    filePath));
+        return resolved;
+
+    case FilesMode.runtime:
+        auto runtimeRoot = realPathOf(buildPath(base, runtimeDirName));
+        if (within(resolved, runtimeRoot))
+            return resolved;
+        throw new PathError(format(
+                "Path '%s' resolves to %s, which is outside %s/ (filesystem access is disabled)",
+                filePath, resolved, runtimeDirName));
+
+    case FilesMode.sandbox:
+        if (within(resolved, base))
+            return resolved;
+        foreach (root; extraReadRoots)
+            if (within(resolved, realPathOf(root)))
+                return resolved;
+        foreach (root; extraWriteRoots)
+            if (within(resolved, realPathOf(root)))
+                return resolved;
+        throw new PathError(format(
+                "Path '%s' resolves to %s, which is outside base directory %s. "
+                ~ "You are not allowed to access that directory by any means.",
+                filePath, resolved, base));
+    }
+}
+
+/// Membership check used by the listing and search walks: same roots as
+/// safeResolve, but a predicate (walked files may not resolve first).
+bool isWithinRoots(const(string) path, const(ToolContext) ctx)
+{
+    if (ctx.mode == FilesMode.unrestricted)
+        return true;
+    string resolved;
+    try
+        resolved = realPathOf(path);
+    catch (Exception)
+        return false;
+    final switch (ctx.mode)
+    {
+    case FilesMode.unrestricted:
+        return true;
+    case FilesMode.runtime:
+        return within(resolved, realPathOf(buildPath(ctx.baseDir, runtimeDirName)));
+    case FilesMode.sandbox:
+        if (within(resolved, realPathOf(ctx.baseDir)))
+            return true;
+        foreach (root; ctx.extraReadRoots)
+            if (within(resolved, realPathOf(root)))
+                return true;
+        foreach (root; ctx.extraWriteRoots)
+            if (within(resolved, realPathOf(root)))
+                return true;
+        return false;
+    }
+}
+
+/// Join without resolving symlinks: existence and type checks must see the
+/// path the caller named, so a dangling symlink stays visible.
+private string lexicalPath(const(string) filePath, const(string) baseDir)
+{
+    auto expanded = expandTilde(filePath);
+    return isAbsolute(expanded) ? expanded : buildPath(baseDir, expanded);
+}
+
+/// Reject glob patterns that are absolute or contain '..' (either
+/// separator style, so "../foo" and "..\foo" are both caught).
+private string checkPattern(const(string) pattern)
+{
+    if (pattern.startsWith("/") || pattern.startsWith("\\")
+        || (pattern.length >= 2 && isAlpha(pattern[0]) && pattern[1] == ':'))
+        return format("error: pattern '%s' must be relative, not absolute", pattern);
+    foreach (part; pattern.split('/'))
+        if (part == "..")
+            return format("error: pattern '%s' contains '..', which is not allowed", pattern);
+    foreach (part; pattern.split('\\'))
+        if (part == "..")
+            return format("error: pattern '%s' contains '..', which is not allowed", pattern);
+    return null;
+}
+
+/++
+full_match semantics: "**" spans path segments, "*" and "?" stay inside one
+segment and never cross '/'.
++/
+bool fullGlobMatch(const(string) pattern, const(string) path)
+{
+    return matchComponents(pattern.split('/'), path.split('/'));
+}
+
+private bool matchComponents(const(string)[] pat, const(string)[] seg)
+{
+    if (!pat.length)
+        return !seg.length;
+    if (pat[0] == "**")
+    {
+        foreach (i; 0 .. seg.length + 1)
+            if (matchComponents(pat[1 .. $], seg[i .. $]))
+                return true;
+        return false;
+    }
+    if (!seg.length)
+        return false;
+    if (!globMatch(seg[0], pat[0]))
+        return false;
+    return matchComponents(pat[1 .. $], seg[1 .. $]);
+}
+
+/// Split "/opt/lib/**/*.d" into the glob-free root and the relative
+/// pattern, so the root can be authorized like any other path.
+private string[2] splitAbsoluteGlob(const(string) pattern)
+{
+    auto parts = pattern.split('/');
+    size_t globStart = parts.length;
+    foreach (i, part; parts)
+        if (part.indexOf('*') >= 0 || part.indexOf('?') >= 0
+            || part.indexOf('[') >= 0 || part.indexOf(']') >= 0)
+        {
+            globStart = i;
+            break;
+        }
+    string[2] result;
+    if (globStart == 0)
+    {
+        result[0] = "/";
+        result[1] = join(parts, "/");
+    }
+    else
+    {
+        result[0] = join(parts[0 .. globStart], "/");
+        result[1] = globStart < parts.length ? join(parts[globStart .. $], "/") : "*";
+    }
+    if (!result[0].startsWith("/"))
+        result[0] = "/" ~ result[0];
+    return result;
+}
+
+/// Fully resolved runtime-dir path for the memory/history special cases.
+private string runtimeFile(const(string) baseDir, const(string) rel)
+{
+    return realPathOf(buildPath(realPathOf(baseDir), runtimeDirName, rel));
+}
+
+private bool isTruthy(const(JSONValue) v)
+{
+    final switch (v.type)
+    {
+    case JSONType.null_:
+    case JSONType.false_:
+        return false;
+    case JSONType.true_:
+        return true;
+    case JSONType.integer:
+        return v.integer != 0;
+    case JSONType.uinteger:
+        return v.uinteger != 0;
+    case JSONType.float_:
+        return v.floating != 0;
+    case JSONType.string:
+        return v.str.length != 0;
+    case JSONType.array:
+        return v.array.length != 0;
+    case JSONType.object:
+        return v.object.length != 0;
+    }
+}
+
+/++
+Read a file as numbered lines (or list a directory). The output ends with a
+`[checksum=...]` trailer so a later edit can prove the file did not change.
++/
+string readFile(const(string) filePath, const(ToolContext) ctx,
+    long offset = 1, long limit = defaultMaxReadLines, long tail = -1)
+{
+    string resolved;
+    try
+        resolved = safeResolve(filePath, ctx.baseDir, ctx.mode,
+            ctx.extraReadRoots, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (!exists(resolved))
+    {
+        if (resolved == runtimeFile(ctx.baseDir, memoryRelPath))
+            return format(
+                "%1$s/%2$s does not exist yet. This file stores durable, reusable "
+                    ~ "lessons (short bulleted notes) that persist across sessions. "
+                    ~ "Create it when you learn something worth remembering — tool quirks, "
+                    ~ "API pitfalls, syntax surprises, or project-specific conventions. "
+                    ~ "For detailed topics, create separate files in %1$s/ and reference "
+                    ~ "them from MEMORY.md.",
+                runtimeDirName, memoryRelPath);
+        if (resolved == runtimeFile(ctx.baseDir, historyRelPath))
+            return format(
+                "No history yet. Update %s/%s when you learn something worth "
+                    ~ "remembering long-term about the project.",
+                runtimeDirName, memoryRelPath);
+        return format("error: path does not exist: \"%s\"", filePath);
+    }
+
+    if (isDir(resolved))
+    {
+        string[] names;
+        try
+        {
+            foreach (child; dirEntries(resolved, SpanMode.shallow))
+                names ~= baseName(child.name) ~ (child.isDir ? "/" : "");
+        }
+        catch (FileException e)
+            return format("error: read_file: permission denied listing directory %s: %s",
+                filePath, e.msg);
+        names.sort;
+        string[] emitted;
+        size_t bytes;
+        bool truncated;
+        foreach (name; names)
+        {
+            auto encoded = name.length + 1;
+            if (bytes + encoded > ctx.maxOutputBytes)
+            {
+                truncated = true;
+                break;
+            }
+            emitted ~= name;
+            bytes += encoded;
+        }
+        auto result = join(emitted, "\n");
+        if (truncated)
+            result ~= format("\n[truncated at %sKB]", ctx.maxOutputBytes / 1024);
+        return result;
+    }
+
+    ubyte[] raw;
+    try
+        raw = readBytes(resolved);
+    catch (Exception e)
+    {
+        if (!exists(resolved))
+            return format("error: file not found (removed after check): %s", filePath);
+        return format("error: read_file: permission denied opening %s: %s", filePath, e.msg);
+    }
+
+    if (raw[0 .. raw.length < binaryCheckBytes ? raw.length : binaryCheckBytes]
+        .any!(b => b == 0))
+        return format("error: binary file detected: %s", filePath);
+
+    const(char)[] text;
+    try
+    {
+        validate(cast(const(char)[]) raw);
+        text = cast(const(char)[]) raw;
+    }
+    catch (Exception e)
+        return format("error: failed to decode %s as UTF-8: %s", filePath, e.msg);
+
+    auto lines = splitTextLines(text);
+
+    size_t start;
+    if (tail >= 0)
+    {
+        auto t = tail < 1 ? 1 : tail;
+        if (t == 1 && limit > 1)
+            t = limit;
+        start = lines.length > cast(size_t) t ? lines.length - cast(size_t) t : 0;
+    }
+    else
+        start = offset > 1 ? cast(size_t)(offset - 1) : 0;
+
+    auto sliceStart = start < lines.length ? start : lines.length;
+    long sliceEndLong = cast(long) start + limit;
+    if (sliceEndLong < cast(long) sliceStart)
+        sliceEndLong = sliceStart;
+    if (sliceEndLong > cast(long) lines.length)
+        sliceEndLong = cast(long) lines.length;
+    auto selected = lines[sliceStart .. cast(size_t) sliceEndLong];
+
+    string[] emitted;
+    size_t bytes;
+    size_t emittedLines;
+    foreach (i, line; selected)
+    {
+        auto numbered = format("%s: %s", sliceStart + i + 1, clipLine(line));
+        auto encoded = numbered.length + 1;
+        if (bytes + encoded > ctx.maxOutputBytes)
+            break;
+        emitted ~= numbered;
+        bytes += encoded;
+        ++emittedLines;
+    }
+
+    auto remaining = cast(long) lines.length - (cast(long) start + cast(long) emittedLines);
+    auto result = join(emitted, "\n");
+    if (remaining > 0)
+        result ~= format("\n[%s more lines, use offset=%s to continue]",
+            remaining, start + emittedLines + 1);
+    auto suffix = format("[checksum=%s]", checksumOf(raw));
+    return result.length ? result ~ "\n" ~ suffix : suffix;
+}
+
+/// rename(2) first, copy+remove across filesystems.
+private void movePath(const(string) src, const(string) dst)
+{
+    try
+    {
+        rename(src, dst);
+        return;
+    }
+    catch (Exception)
+    {
+    }
+    import std.file : remove, symlink;
+
+    if (isSymlink(src))
+    {
+        auto target = readLink(src);
+        symlink(target, dst);
+        remove(src);
+    }
+    else
+    {
+        auto data = read(src);
+        write(dst, data);
+        remove(src);
+    }
+}
+
+/++
+Create or overwrite a file with content, or atomically rename move_from to
+file_path — exactly one of the two. Ends with a `[checksum=...]` trailer for
+the bytes written or moved.
++/
+string writeFile(const(string) filePath, const(JSONValue) content, bool hasContent,
+    const(string) moveFrom, const(ToolContext) ctx)
+{
+    // An empty content string with move_from set means "not provided".
+    if (hasContent && !isTruthy(content) && moveFrom.length)
+        hasContent = false;
+    if (hasContent && moveFrom.length)
+        return format(
+            "error: write_file received both 'content' and 'move_from'. These are "
+                ~ "mutually exclusive: set 'content' (a string) to create or overwrite "
+                ~ "%s, OR set 'move_from' (a source path) to atomically rename that path "
+                ~ "to %s. Drop whichever one does not apply and retry.",
+            filePath, filePath);
+    if (!hasContent && !moveFrom.length)
+        return format(
+            "error: write_file requires exactly one of 'content' or 'move_from'. "
+                ~ "To create or overwrite %s, pass 'content' as a string (use \"\" for an "
+                ~ "empty file). To rename an existing file to %s, pass 'move_from' with the "
+                ~ "source path. Retry with one of these arguments.",
+            filePath, filePath);
+
+    string resolved;
+    try
+        resolved = safeResolve(filePath, ctx.baseDir, ctx.mode, null, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (isProtectedConfig(resolved))
+        return format(
+            "error: cannot overwrite %s — this file must never be modified by the agent "
+                ~ "under any circumstances",
+            baseName(resolved));
+
+    if (moveFrom.length)
+    {
+        string moveResolved;
+        try
+            moveResolved = safeResolve(moveFrom, ctx.baseDir, ctx.mode, null, ctx.extraWriteRoots);
+        catch (PathError e)
+            return "error: " ~ e.msg;
+        if (isProtectedConfig(moveResolved))
+            return format(
+                "error: cannot move %s — this file must never be modified by the agent "
+                    ~ "under any circumstances",
+                baseName(moveResolved));
+        if (moveResolved == resolved)
+            return format(
+                "error: write_file move_from='%s' and file_path='%s' resolve to the same "
+                    ~ "location, so the rename would be a no-op. To rename a file, set "
+                    ~ "file_path to the new destination path.",
+                moveFrom, filePath);
+
+        // Existence and type checks use the caller-named path so dangling
+        // symlinks behave the same as in delete_file.
+        auto moveOriginal = lexicalPath(moveFrom, ctx.baseDir);
+        if (!exists(moveOriginal) && !isSymlink(moveOriginal))
+            return format("error: move_from not found: %s", moveFrom);
+        if (!isSymlink(moveOriginal) && isDir(moveOriginal))
+            return format(
+                "error: move_from='%s' is a directory. write_file's move_from only renames "
+                    ~ "regular files and symlinks, not directories. Use run_command with "
+                    ~ "'mv' to move a directory.",
+                moveFrom);
+
+        mkdirRecurse(dirName(resolved));
+        movePath(moveOriginal, resolved);
+        auto movedChecksum = computeChecksum(resolved);
+        if (movedChecksum.length)
+            return format("Moved %s -> %s\n[checksum=%s]", moveFrom, filePath, movedChecksum);
+        return format("Moved %s -> %s", moveFrom, filePath);
+    }
+
+    mkdirRecurse(dirName(resolved));
+    string text;
+    if (content.type == JSONType.string)
+        text = content.str;
+    else
+        text = toJSON(content, true);
+    write(resolved, text);
+    return format("Wrote %s bytes to %s\n[checksum=%s]",
+        text.length, filePath, checksumOf(cast(const(ubyte)[]) text));
+}
+
+/// Compare against a syntactically valid supplied checksum; empty result
+/// means "no usable checksum, no guard". Invalid or absent values are
+/// treated as no checksum so weak models are not penalised.
+private string verifyChecksum(const(string) resolved, const(string) expected,
+    const(string) filePath, const(string) toolName)
+{
+    auto want = expected.strip.toLower;
+    if (!want.length || want.length != checkSumHexLen)
+        return null;
+    foreach (ch; want)
+        if (!isHexDigit(ch))
+            return null;
+    auto actual = computeChecksum(resolved);
+    if (!actual.length)
+        return format("error: %s: cannot compute checksum for %s", toolName, filePath);
+    if (want != actual)
+        return format(
+            "error: %s: checksum mismatch on %s. Expected %s, but the file currently "
+                ~ "hashes to %s. The file changed since you last read it. Re-read and retry.",
+            toolName, filePath, want, actual);
+    return null;
+}
+
+/// True when the file uses CRLF exclusively (every LF has a CR partner).
+private bool isPureCrlf(const(char)[] content)
+{
+    if (content.indexOf("\r\n") < 0)
+        return false;
+    return content.replace("\r\n", "").indexOf('\n') < 0;
+}
+
+/++
+Replace old_string with new_string in an existing file. CRLF-only files are
+edited on normalized text with the endings restored. Returns `Edited
+<path>` plus a fresh checksum.
++/
+string editFile(const(string) filePath, const(string) oldString,
+    const(string) newString, const(ToolContext) ctx,
+    bool replaceAll = false, long lineNumber = 0, const(string) checksum = "")
+{
+    string resolved;
+    try
+        resolved = safeResolve(filePath, ctx.baseDir, ctx.mode, null, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (isProtectedConfig(resolved))
+        return format(
+            "error: cannot edit %s — this file must never be modified by the agent "
+                ~ "under any circumstances",
+            baseName(resolved));
+    if (!exists(resolved))
+        return format("error: file does not exist: %s", filePath);
+
+    auto guard = verifyChecksum(resolved, checksum, filePath, "edit_file");
+    if (guard.length)
+        return guard;
+
+    if (!oldString.length)
+        return "error: edit_file requires a non-empty 'old_string' to locate the text "
+            ~ "to replace. To insert text into a file, pass the surrounding context as "
+            ~ "'old_string' and the context plus your new content as 'new_string'. To "
+            ~ "create a new file or overwrite one entirely, use write_file instead.";
+
+    ubyte[] raw;
+    try
+        raw = readBytes(resolved);
+    catch (Exception e)
+        return format("error: edit_file: cannot read %s: %s", filePath, e.msg);
+
+    const(char)[] content;
+    try
+    {
+        validate(cast(const(char)[]) raw);
+        content = cast(const(char)[]) raw;
+    }
+    catch (Exception e)
+        return format("error: edit_file: %s is not valid UTF-8 text; edit_file only "
+                ~ "handles text files: %s", filePath, e.msg);
+
+    auto crlf = isPureCrlf(content);
+    if (crlf)
+        content = replace(content, "\r\n", "\n");
+
+    string newContent;
+    try
+        newContent = replaceContent(content, oldString, newString, replaceAll,
+            lineNumber, maxLineLength);
+    catch (EditError e)
+        return format("error: edit_file: %s (in %s)", e.msg, filePath);
+
+    if (crlf)
+        newContent = replace(replace(newContent, "\r\n", "\n"), "\n", "\r\n");
+    try
+        write(resolved, newContent);
+    catch (Exception e)
+        return format("error: edit_file: cannot write %s: %s", filePath, e.msg);
+    return format("Edited %s\n[checksum=%s]", filePath,
+        checksumOf(cast(const(ubyte)[]) newContent));
+}
+
+/// std.file.isSymlink throws when the path is missing; callers want false.
+private bool isSymlinkSafe(const(string) path)
+{
+    try
+        return isSymlink(path);
+    catch (Exception)
+        return false;
+}
+
+/// isDir that reports false instead of throwing on unreadable entries.
+private bool isDirSafe(const(string) path)
+{
+    try
+        return isDir(path);
+    catch (Exception)
+        return false;
+}
+
+/// Total size of all files under dir, without following symlink targets.
+private ulong dirSize(const(string) dir)
+{
+    ulong total;
+    try
+    {
+        foreach (e; dirEntries(dir, SpanMode.depth))
+        {
+            try
+                total += e.size;
+            catch (Exception)
+            {
+            }
+        }
+    }
+    catch (Exception)
+    {
+    }
+    return total;
+}
+
+/++
+Enforce trash retention: entries older than a week go first, then the
+oldest entries until the total fits the size cap. exclude names the entry
+just added — its size still counts against the budget.
++/
+private void cleanupTrash(const(string) baseDir, const(string) exclude = "")
+{
+    auto trashRoot = buildPath(baseDir, runtimeDirName, trashDirName);
+    if (!isDirSafe(trashRoot))
+        return;
+
+    struct Entry
+    {
+        long mtime;
+        ulong size;
+        string path;
+        string name;
+    }
+
+    auto now = Clock.currTime().toUnixTime();
+    Entry[] entries;
+    foreach (e; dirEntries(trashRoot, SpanMode.shallow))
+    {
+        auto name = baseName(e.name);
+        if (name == trashIndexName)
+            continue;
+        try
+        {
+            if (!e.isDir)
+                continue;
+            entries ~= Entry(e.timeLastModified.toUnixTime(), dirSize(e.name), e.name, name);
+        }
+        catch (Exception)
+            continue;
+    }
+
+    Entry[] remaining;
+    foreach (e; entries)
+    {
+        if (now - e.mtime > trashMaxAgeSeconds && e.name != exclude)
+        {
+            try
+                rmdirRecurse(e.path);
+            catch (Exception)
+            {
+            }
+        }
+        else
+            remaining ~= e;
+    }
+
+    remaining.sort!((a, b) => a.mtime < b.mtime);
+    ulong total;
+    foreach (e; remaining)
+        total += e.size;
+    foreach (e; remaining)
+    {
+        if (total <= trashMaxBytes)
+            break;
+        if (e.name == exclude)
+            continue;
+        try
+        {
+            rmdirRecurse(e.path);
+            total -= e.size;
+        }
+        catch (Exception)
+        {
+        }
+    }
+}
+
+/++
+Soft delete: move the file into .mbaete/trash/<id>/ and append an index
+entry. Directories and protected config files are refused; symlinks move
+as links, not as their targets.
++/
+string deleteFile(const(string) filePath, const(ToolContext) ctx,
+    const(string) toolCallId = "")
+{
+    string resolved;
+    try
+        resolved = safeResolve(filePath, ctx.baseDir, ctx.mode, null, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (isProtectedConfig(resolved))
+        return format(
+            "error: cannot delete %s — this file must never be modified by the agent "
+                ~ "under any circumstances",
+            baseName(resolved));
+
+    auto original = lexicalPath(filePath, ctx.baseDir);
+    if (!exists(original) && !isSymlinkSafe(original))
+        return format("error: file not found: %s", filePath);
+    if (!isSymlinkSafe(original) && isDirSafe(original))
+        return format(
+            "error: %s is a directory. delete_file only removes regular files and symlinks "
+                ~ "(no recursive directory removal). List the directory with list_files, "
+                ~ "then delete each file individually.",
+            filePath);
+
+    cleanupTrash(ctx.baseDir);
+
+    import std.uuid : randomUUID;
+
+    auto trashId = randomUUID().toString.replace("-", "");
+    auto trashRoot = buildPath(ctx.baseDir, runtimeDirName, trashDirName);
+    auto trashDir = buildPath(trashRoot, trashId);
+    mkdirRecurse(trashDir);
+    movePath(original, buildPath(trashDir, baseName(original)));
+
+    cleanupTrash(ctx.baseDir, trashId);
+
+    auto now = Clock.currTime(UTC());
+    auto timestamp = format("%04d-%02d-%02dT%02d:%02d:%02dZ",
+        now.year, cast(int) now.month, now.day, now.hour, now.minute, now.second);
+    JSONValue[string] record = [
+        "trash_id": JSONValue(trashId),
+        "original_path": JSONValue(filePath),
+        "timestamp": JSONValue(timestamp),
+        "tool_call_id": JSONValue(toolCallId),
+    ];
+    try
+        append(buildPath(trashRoot, trashIndexName), JSONValue(record).toString() ~ "\n");
+    catch (Exception)
+    {
+        // advisory index only: a failed append must not fail the delete
+    }
+
+    return format("Trashed %s -> %s/%s/%s", filePath, runtimeDirName, trashDirName, trashId);
+}
+
+/++
+Recursively list files matching a glob, newest by mtime first. Results are
+capped at maxListResults plus the shared output byte budget; the walk
+itself stops after maxListWalkEntries visited files.
++/
+string listFiles(const(string) pattern, const(string) path, const(ToolContext) ctx)
+{
+    string pat;
+    try
+        pat = expandTilde(pattern);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    string searchPath = path;
+    if (pat.startsWith("/"))
+    {
+        auto parts = splitAbsoluteGlob(pat);
+        searchPath = parts[0];
+        pat = parts[1];
+    }
+    else
+    {
+        auto err = checkPattern(pat);
+        if (err.length)
+            return err;
+    }
+
+    string root;
+    try
+        root = safeResolve(searchPath, ctx.baseDir, ctx.mode,
+            ctx.extraReadRoots, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (!exists(root))
+        return format("error: path does not exist: \"%s\"", searchPath);
+
+    auto base = realPathOf(ctx.baseDir);
+
+    if (isFile(root))
+    {
+        if (!isWithinRoots(root, ctx))
+            return format("error: %s is outside allowed roots", searchPath);
+        return within(root, base) ? relativePath(root, base) : root;
+    }
+    if (!isDirSafe(root))
+        return format("error: path is not a directory: %s", searchPath);
+
+    struct Match
+    {
+        long mtime;
+        size_t order;
+        string path;
+    }
+
+    Match[] matched;
+    string[] stack = [root];
+    size_t visited;
+    bool walkTruncated;
+    while (stack.length && !walkTruncated)
+    {
+        auto dir = stack[$ - 1];
+        stack = stack[0 .. $ - 1];
+        foreach (entry; dirEntries(dir, SpanMode.shallow))
+        {
+            bool entryIsDir;
+            try
+                entryIsDir = entry.isDir;
+            catch (Exception)
+                entryIsDir = false;
+            if (entryIsDir)
+            {
+                if (baseName(entry.name) == ".git" || isSymlinkSafe(entry.name))
+                    continue; // never descend into .git or symlinked dirs
+                stack ~= entry.name;
+                continue;
+            }
+            ++visited;
+            if (visited > maxListWalkEntries)
+            {
+                walkTruncated = true;
+                break;
+            }
+            auto rel = relativePath(entry.name, root);
+            if (!fullGlobMatch(pat, rel))
+                continue;
+            if (!isWithinRoots(entry.name, ctx))
+                continue;
+            long mtime;
+            try
+                mtime = entry.timeLastModified.toUnixTime; // broken symlinks sort last
+            catch (Exception)
+                mtime = 0;
+            matched ~= Match(mtime, matched.length, entry.name);
+        }
+    }
+
+    if (!matched.length)
+    {
+        if (walkTruncated)
+            return format(
+                "No files matched the pattern in the first %s entries visited. "
+                    ~ "Search stopped early — narrow the path or use a more specific pattern.",
+                maxListWalkEntries);
+        return "No files matched the pattern.";
+    }
+
+    // mtime desc, insertion order as the tie-breaker: same result as a
+    // stable sort, which Phobos does not provide.
+    matched.sort!((a, b) => a.mtime != b.mtime ? a.mtime > b.mtime : a.order < b.order);
+
+    auto totalMatched = matched.length;
+    auto countTruncated = totalMatched > maxListResults;
+    auto take = countTruncated ? maxListResults : totalMatched;
+    string[] emitted;
+    size_t bytes;
+    bool byteTruncated;
+    foreach (i; 0 .. take)
+    {
+        auto rel = within(matched[i].path, base)
+            ? relativePath(matched[i].path, base) : matched[i].path;
+        auto encoded = rel.length + 1;
+        if (bytes + encoded > ctx.maxOutputBytes)
+        {
+            byteTruncated = true;
+            break;
+        }
+        emitted ~= rel;
+        bytes += encoded;
+    }
+
+    auto result = join(emitted, "\n");
+    string[] notes;
+    if (walkTruncated)
+        notes ~= format(
+            "Search stopped after visiting %s entries; results may be incomplete "
+                ~ "and not globally sorted by mtime.",
+            maxListWalkEntries);
+    if (countTruncated || byteTruncated)
+        notes ~= format("Showing first %s of %s matches (by mtime, newest first).",
+            emitted.length, totalMatched);
+    if (notes.length)
+        result ~= "\n(" ~ join(notes, " ") ~ " Narrow the path or pattern.)";
+    return result;
+}
+
+/// One retained grep line: number, display text (already clipped), and
+/// whether it matched.
+private struct GrepEntry
+{
+    size_t lineNo;
+    string text;
+    bool isMatch;
+}
+
+/// Merged window of matches plus their surrounding context.
+private struct GrepBlock
+{
+    GrepEntry[] entries;
+}
+
+private struct GrepFileResult
+{
+    size_t count;
+    GrepBlock[] blocks;
+    bool skippedLongLine;
+}
+
+/++
+Search one file line by line. Returns the total match count (even beyond
+the retained window) and context blocks for the first keep matches only;
+overlapping and adjacent windows merge into one block. Invalid UTF-8 or
+unreadable files yield an empty result, a line over the cap sets
+skippedLongLine and discards partial blocks.
++/
+private GrepFileResult grepFile(const(string) path, const(Regex!char) re,
+    size_t contextLines, size_t keep)
+{
+    GrepFileResult res;
+    if (!keep)
+        return res;
+
+    GrepBlock[] blocks;
+    GrepEntry[] before;
+    size_t afterNeeded;
+    size_t lineNo;
+
+    try
+    {
+        auto f = File(path, "r");
+        foreach (rawLine; f.byLine(KeepTerminator.no))
+        {
+            ++lineNo;
+            auto line = rawLine;
+            if (line.length && line[$ - 1] == '\r')
+                line = line[0 .. $ - 1];
+            if (line.length > maxGrepLineChars)
+            {
+                res.skippedLongLine = true;
+                return GrepFileResult(0, null, true);
+            }
+            validate(line); // invalid UTF-8 skips the whole file
+
+            auto matched = !matchFirst(line, re).empty;
+            if (matched)
+                ++res.count;
+            auto shown = clipLine(line);
+
+            if (matched && res.count <= keep)
+            {
+                auto entry = GrepEntry(lineNo, shown, true);
+                // signed math: lineNo - contextLines may go negative
+                if (blocks.length
+                    && cast(long) lineNo - cast(long) contextLines
+                        <= cast(long)(blocks[$ - 1].entries[$ - 1].lineNo + 1))
+                {
+                    auto prevEnd = blocks[$ - 1].entries[$ - 1].lineNo;
+                    foreach (ctxE; before)
+                        if (ctxE.lineNo > prevEnd)
+                            blocks[$ - 1].entries ~= ctxE;
+                    blocks[$ - 1].entries ~= entry;
+                }
+                else
+                {
+                    auto seeded = before.dup;
+                    seeded ~= entry;
+                    blocks ~= GrepBlock(seeded);
+                }
+                afterNeeded = contextLines;
+            }
+            else if (afterNeeded > 0)
+            {
+                blocks[$ - 1].entries ~= GrepEntry(lineNo, shown, false);
+                --afterNeeded;
+            }
+
+            if (res.count < keep)
+            {
+                before ~= GrepEntry(lineNo, shown, false);
+                if (before.length > contextLines)
+                    before = before[$ - contextLines .. $];
+            }
+        }
+    }
+    catch (Exception)
+        return GrepFileResult(0, null, false); // unreadable or undecodable
+
+    res.count = res.blocks is null ? res.count : res.count;
+    res.blocks = blocks;
+    return res;
+}
+
+/// Candidate for the newest-first search window: mtime desc, then path.
+private struct FileCandidate
+{
+    long mtime;
+    string path;
+}
+
+private bool betterCandidate(const(FileCandidate) a, const(FileCandidate) b)
+{
+    if (a.mtime != b.mtime)
+        return a.mtime > b.mtime;
+    return a.path < b.path;
+}
+
+/// Insert into a bounded newest-first window: memory stays capped at
+/// maxGrepFiles paths whatever the workspace holds.
+private void offerTop(ref FileCandidate[] top, FileCandidate c)
+{
+    if (top.length < maxGrepFiles)
+    {
+        top ~= c;
+        auto i = top.length - 1;
+        while (i > 0 && betterCandidate(top[i], top[i - 1]))
+        {
+            top[i] = top[i - 1];
+            --i;
+        }
+        top[i] = c;
+        return;
+    }
+    if (!betterCandidate(c, top[$ - 1]))
+        return;
+    top[$ - 1] = c;
+    auto i = top.length - 1;
+    while (i > 0 && betterCandidate(top[i], top[i - 1]))
+    {
+        auto swap = top[i];
+        top[i] = top[i - 1];
+        top[i - 1] = swap;
+        --i;
+    }
+}
+
+/++
+Search file contents with a regex. Files stream line by line; only the first
+maxGrepMatches matches plus context are retained, and only the newest
+maxGrepFiles eligible files are visited — results are newest-file first.
++/
+string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
+    const(string) include = "", bool caseInsensitive = false, long contextLinesRaw = 0)
+{
+    auto contextLines = contextLinesRaw < 0 ? 0
+        : contextLinesRaw > maxGrepContextLines ? maxGrepContextLines
+        : cast(size_t) contextLinesRaw;
+
+    if (include.length && ctx.mode != FilesMode.unrestricted)
+    {
+        auto err = checkPattern(include);
+        if (err.length)
+            return err;
+    }
+
+    Regex!char re;
+    try
+        re = caseInsensitive ? regex(pattern, "i") : regex(pattern);
+    catch (Exception e)
+        return format("error: invalid regex '%s': %s", pattern, e.msg);
+
+    string root;
+    try
+        root = safeResolve(path, ctx.baseDir, ctx.mode,
+            ctx.extraReadRoots, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (!exists(root))
+        return format("error: path does not exist: \"%s\"", path);
+
+    auto base = realPathOf(ctx.baseDir);
+    FileCandidate[] candidates;
+    size_t eligible;
+    size_t skippedLongLines;
+
+    if (isFile(root))
+    {
+        // single file: include is ignored, grep it directly
+        if (!isWithinRoots(root, ctx))
+            return format("error: %s is outside allowed roots", path);
+        candidates = [FileCandidate(0, root)];
+    }
+    else if (!isDirSafe(root))
+        return format("error: path is not a directory: %s", path);
+    else
+    {
+        // '**/' keeps '*.py' matching at any depth, root included; an
+        // empty include must not become '**/' (its empty trailing segment
+        // matches no filename at all), so it maps to '**/*'.
+        auto includePattern = !include.length ? "**/*"
+            : include.startsWith("**/") ? include : "**/" ~ include;
+        string[] stack = [root];
+        while (stack.length)
+        {
+            auto dir = stack[$ - 1];
+            stack = stack[0 .. $ - 1];
+            foreach (entry; dirEntries(dir, SpanMode.shallow))
+            {
+                bool entryIsDir;
+                try
+                    entryIsDir = entry.isDir;
+                catch (Exception)
+                    entryIsDir = false;
+                if (entryIsDir)
+                {
+                    if (baseName(entry.name) == ".git" || isSymlinkSafe(entry.name))
+                        continue;
+                    stack ~= entry.name;
+                    continue;
+                }
+                auto rel = relativePath(entry.name, root);
+                if (!fullGlobMatch(includePattern, rel))
+                    continue;
+                if (!isWithinRoots(entry.name, ctx))
+                    continue;
+                bool entryIsFile;
+                long mtime;
+                try
+                {
+                    entryIsFile = entry.isFile; // skips FIFOs, broken links
+                    mtime = entry.timeLastModified.toUnixTime;
+                }
+                catch (Exception)
+                    continue;
+                if (!entryIsFile)
+                    continue;
+                ++eligible;
+                offerTop(candidates, FileCandidate(mtime, entry.name));
+            }
+        }
+    }
+
+    struct Grouped
+    {
+        string path;
+        GrepBlock[] blocks;
+    }
+
+    Grouped[] grouped;
+    size_t totalFound;
+    foreach (cand; candidates)
+    {
+        auto keep = totalFound < maxGrepMatches ? maxGrepMatches - totalFound : 0;
+        auto res = grepFile(cand.path, re, contextLines, keep);
+        if (res.skippedLongLine)
+        {
+            ++skippedLongLines;
+            continue;
+        }
+        totalFound += res.count;
+        if (res.blocks.length)
+            grouped ~= Grouped(cand.path, res.blocks);
+    }
+
+    string[] notes;
+    if (eligible > maxGrepFiles)
+        notes ~= format(
+            "Only the %s most recently modified of %s files were searched; results "
+                ~ "may be incomplete. Narrow the path or include pattern.",
+            maxGrepFiles, eligible);
+    if (skippedLongLines)
+        notes ~= format("Skipped %s file%s containing a line longer than %sMB.",
+            skippedLongLines, skippedLongLines == 1 ? "" : "s",
+            maxGrepLineChars / (1024 * 1024));
+
+    if (!grouped.length)
+    {
+        auto result = "No matches found.";
+        if (notes.length)
+            result ~= "\n(" ~ join(notes, " ") ~ ")";
+        return result;
+    }
+
+    string[] parts;
+    size_t bytes;
+    bool byteTruncated;
+    auto header = format("Found %s match%s", totalFound, totalFound == 1 ? "" : "es");
+    parts ~= header;
+    bytes += header.length + 1;
+
+    foreach (g; grouped)
+    {
+        auto rel = within(g.path, base) ? relativePath(g.path, base) : g.path;
+        auto fileHeader = "\n" ~ rel ~ ":";
+        auto encoded = fileHeader.length + 1;
+        if (bytes + encoded > ctx.maxOutputBytes)
+        {
+            byteTruncated = true;
+            break;
+        }
+        parts ~= fileHeader;
+        bytes += encoded;
+
+        foreach (bi, block; g.blocks)
+        {
+            if (bi > 0 && contextLines > 0)
+            {
+                if (bytes + "  --".length + 1 > ctx.maxOutputBytes)
+                {
+                    byteTruncated = true;
+                    break;
+                }
+                parts ~= "  --";
+                bytes += "  --".length + 1;
+            }
+            foreach (e; block.entries)
+            {
+                auto marker = contextLines > 0 && e.isMatch ? "  <<<" : "";
+                auto entryLine = format("  Line %s: %s%s", e.lineNo, e.text, marker);
+                auto entryBytes = entryLine.length + 1;
+                if (bytes + entryBytes > ctx.maxOutputBytes)
+                {
+                    byteTruncated = true;
+                    break;
+                }
+                parts ~= entryLine;
+                bytes += entryBytes;
+            }
+            if (byteTruncated)
+                break;
+        }
+        if (byteTruncated)
+            break;
+    }
+
+    auto result = join(parts, "\n");
+    if (totalFound > maxGrepMatches || byteTruncated)
+        notes = [format(
+                "Results truncated: showing first %s matches. Use a more specific pattern or path.",
+                maxGrepMatches)] ~ notes;
+    if (notes.length)
+        result ~= "\n(" ~ join(notes, " ") ~ ")";
+    return result;
+}
+
+// ---------- arguments ----------
+
+/// Key lookup: null when the key is absent (or args is not an object).
+private const(JSONValue)* argOf(const(JSONValue) args, const(string) key)
+{
+    if (args.type != JSONType.object)
+        return null;
+    auto map = args.object;
+    return key in map;
+}
+
+/++
+Integer coercion with the reference semantics: integers pass, floats
+truncate, numeric strings parse, booleans get their own complaint and
+everything else is rejected by name. Returns null on success.
++/
+private string coerceInt(const(JSONValue) v, const(string) name, ref long value)
+{
+    switch (v.type)
+    {
+    case JSONType.integer:
+        value = v.integer;
+        return null;
+    case JSONType.uinteger:
+        value = cast(long) v.uinteger;
+        return null;
+    case JSONType.float_:
+        value = cast(long) v.floating;
+        return null;
+    case JSONType.string:
+        try
+        {
+            value = to!long(v.str);
+            return null;
+        }
+        catch (Exception)
+            return format("error: %s must be an integer", name);
+    case JSONType.true_:
+    case JSONType.false_:
+        return format("error: %s must be an integer, not a boolean", name);
+    default:
+        return format("error: %s must be an integer", name);
+    }
+}
+
+/// Optional integer argument; an absent key keeps value untouched, a
+/// present one (null included) must coerce.
+private string coerceIntArg(const(JSONValue) args, const(string) key,
+    const(string) name, ref long value)
+{
+    auto v = argOf(args, key);
+    if (v is null)
+        return null;
+    return coerceInt(*v, name, value);
+}
+
+/// Text for a missing required argument: the KeyError the calling loop
+/// would otherwise wrap, byte for byte.
+private string missingArg(const(string) name, const(string) key)
+{
+    return format("error: tool '%s' raised KeyError: '%s'", name, key);
+}
+
+/// Text for a required argument of the wrong JSON type.
+private string typeErr(const(string) name, const(string) key, const(string) expected)
+{
+    return format("error: tool '%s' raised TypeError: '%s' must be %s", name, key, expected);
+}
+
+/// Required string argument: null result means success.
+private string requireStr(const(JSONValue) args, const(string) name,
+    const(string) key, out string value)
+{
+    auto v = argOf(args, key);
+    if (v is null)
+        return missingArg(name, key);
+    if (v.type != JSONType.string)
+        return typeErr(name, key, "a string");
+    value = v.str;
+    return null;
+}
+
+/// Optional string argument; anything unusable falls back to fallback.
+private string optionalStr(const(JSONValue) args, const(string) key, const(string) fallback)
+{
+    auto v = argOf(args, key);
+    if (v !is null && v.type == JSONType.string)
+        return v.str;
+    return fallback;
+}
+
+/// Exception class name the way python prints it: bare, no module prefix.
+private string exTypeName(const(Exception) e)
+{
+    auto name = typeid(e).name;
+    auto dot = lastIndexOf(name, '.');
+    return dot < 0 ? name : name[dot + 1 .. $];
+}
+
+// ---------- schemas ----------
+
+/// Sentinel: omit default/minimum from an integer property.
+enum noBound = long.min;
+
+private JSONValue strProp(const(string) description)
+{
+    JSONValue v;
+    v["type"] = "string";
+    v["description"] = description;
+    return v;
+}
+
+private JSONValue intProp(const(string) description, long def = noBound, long min = noBound)
+{
+    JSONValue v;
+    v["type"] = "integer";
+    v["description"] = description;
+    if (def != noBound)
+        v["default"] = def;
+    if (min != noBound)
+        v["minimum"] = min;
+    return v;
+}
+
+private JSONValue boolProp(const(string) description, bool def)
+{
+    JSONValue v;
+    v["type"] = "boolean";
+    v["description"] = description;
+    v["default"] = def;
+    return v;
+}
+
+private JSONValue params(JSONValue[string] properties, const(string)[] required)
+{
+    JSONValue v;
+    v["type"] = "object";
+    JSONValue props;
+    props.object = properties;
+    v["properties"] = props;
+    if (required.length)
+    {
+        JSONValue[] items;
+        foreach (r; required)
+            items ~= JSONValue(r);
+        JSONValue req;
+        req.array = items;
+        v["required"] = req;
+    }
+    return v;
+}
+
+private JSONValue functionTool(const(string) name, const(string) description, JSONValue parameters)
+{
+    JSONValue fn;
+    fn["name"] = name;
+    fn["description"] = description;
+    fn["parameters"] = parameters;
+    JSONValue t;
+    t["type"] = "function";
+    t["function"] = fn;
+    return t;
+}
+
+/++
+Function schemas for the advertised tools, in the shape every
+OpenAI-compatible endpoint accepts. The loop attaches the result to its
+request as `"tools": toolSchemas()`. `readLimit` mirrors the
+configured read_file default so the advertised schema matches the cap.
++/
+JSONValue toolSchemas(long readLimit = defaultMaxReadLines)
+{
+    JSONValue[] list;
+    list ~= functionTool("read_file",
+        "Read a file as numbered lines, or list a directory. Paginate with "
+            ~ "offset/limit, or tail_lines=N for the file end; truncated output "
+            ~ "shows the next offset. Appends a [checksum=...] trailer: pass it "
+            ~ "to a later edit_file to catch changes between read and edit.",
+        params([
+            "file_path": strProp("Path to the file or directory to read."),
+            "offset": intProp("1-based line number to start reading from.", 1),
+            "limit": intProp("Maximum number of lines to return.", readLimit),
+            "tail_lines": intProp(
+                "Lines to return from the end of the file. Mutually exclusive with offset.",
+                noBound, 1),
+        ], ["file_path"]));
+    list ~= functionTool("write_file",
+        "Create or overwrite a file with content, or atomically rename move_from "
+            ~ "to file_path (never both). Parent directories are created. Returns "
+            ~ "a [checksum=...] trailer for the bytes written or moved.",
+        params([
+            "file_path": strProp("Destination path."),
+            "content": strProp("The content to write. Do not set with move_from."),
+            "move_from": strProp(
+                "Source path to atomically rename to file_path. Do not set with content."),
+        ], ["file_path"]));
+    list ~= functionTool("edit_file",
+        "Replace old_string with new_string in an existing file. Prefer this over "
+            ~ "write_file for changes. Returns a fresh [checksum=...] trailer, so "
+            ~ "consecutive edits chain without re-reading.",
+        params([
+            "file_path": strProp("Path to the file to edit."),
+            "old_string": strProp(
+                "Exact text to find and replace. When it appears more than once, "
+                    ~ "add line_number or widen it with more context."),
+            "new_string": strProp("The replacement text."),
+            "replace_all": boolProp("Replace every occurrence.", false),
+            "line_number": intProp(
+                "1-based line number from read_file: only replace the match touching this line."),
+            "checksum": strProp(
+                "Latest [checksum=...] reported for this path; the edit fails if the file no longer hashes to it."),
+        ], ["file_path", "old_string", "new_string"]));
+    list ~= functionTool("delete_file",
+        "Delete a file by moving it to the trash. Directories are refused.",
+        params(["file_path": strProp("Path to the file to delete.")], ["file_path"]));
+    list ~= functionTool("list_files",
+        "Recursively list files matching a glob, newest first, relative to the "
+            ~ "base directory.",
+        params([
+            "pattern": strProp("Glob pattern to match files, e.g. \"**/*.py\"."),
+            "path": strProp("Directory or file to search in, relative to the base directory."),
+        ], ["pattern"]));
+    list ~= functionTool("grep",
+        "Search file contents with a regular expression; matches are grouped by "
+            ~ "file with line numbers, newest files first.",
+        params([
+            "pattern": strProp("Regular expression to search for."),
+            "path": strProp("Directory or file to search in, relative to the base directory."),
+            "include": strProp("Glob filter for filenames, e.g. \"*.py\"."),
+            "case_insensitive": boolProp("Search case-insensitively.", false),
+            "context_lines": intProp(
+                "Surrounding lines to show before and after each match.", 0, 0),
+        ], ["pattern"]));
+    JSONValue result;
+    result.array = list;
+    return result;
+}
+
+// ---------- dispatch ----------
+
+/// Tool names the loop may receive. Unknown names get this list back.
+enum string[] availableTools = [
+    "read_file", "write_file", "edit_file", "delete_file", "list_files", "grep",
+];
+
+/// Alternate names models still emit, mapped to an available tool. They
+/// produce a "did you mean" error rather than dispatching.
+private string aliasTarget(const(string) name)
+{
+    switch (name)
+    {
+    case "search":
+    case "search_files":
+        return "grep";
+    case "find_files":
+        return "list_files";
+    case "create_file":
+    case "file_write":
+        return "write_file";
+    case "file_read":
+        return "read_file";
+    case "file_edit":
+        return "edit_file";
+    default:
+        return null;
+    }
+}
+
+private string unknownTool(const(string) name)
+{
+    auto suggestion = aliasTarget(name);
+    if (suggestion !is null)
+        return format(
+            "error: tool '%s' raised KeyError: Unknown tool: '%s'. Did you mean '%s'?",
+            name, name, suggestion);
+    return format(
+        "error: tool '%s' raised KeyError: Unknown tool: '%s'. Available tools: %s",
+        name, name, join(availableTools, ", "));
+}
+
+/++
+Route one tool call to its implementation. Never throws: every failure
+comes back as the `error: ...` string the loop shows the model, including
+the exact text the loop would otherwise wrap around a raised exception
+(unknown tool, missing argument, wrong type).
++/
+string dispatch(const(string) name, const(JSONValue) args, const(ToolContext) ctx,
+    const(string) toolCallId = "")
+{
+    try
+        return dispatchCall(name, args, ctx, toolCallId);
+    catch (Exception e)
+        return format("error: tool '%s' raised %s: %s", name, exTypeName(e), e.msg);
+}
+
+private string dispatchCall(const(string) name, const(JSONValue) args,
+    const(ToolContext) ctx, const(string) toolCallId)
+{
+    if (args.type != JSONType.object)
+        return format("error: tool '%s' raised TypeError: arguments must be a JSON object", name);
+
+    switch (name)
+    {
+    case "read_file":
+        string filePath;
+        if (auto err = requireStr(args, name, "file_path", filePath))
+            return err;
+        long offset = 1;
+        if (auto err = coerceIntArg(args, "offset", "offset", offset))
+            return err;
+        long limit = ctx.maxReadLines;
+        if (auto err = coerceIntArg(args, "limit", "limit", limit))
+            return err;
+
+        // tail = first truthy of tail_lines, then tail: the fallthrough
+        // keeps a present-but-null tail out of play, like `x or y`.
+        const(JSONValue)* tailVal;
+        auto vt = argOf(args, "tail_lines");
+        if (vt !is null && isTruthy(*vt))
+            tailVal = vt;
+        else
+        {
+            auto va = argOf(args, "tail");
+            if (va !is null && va.type != JSONType.null_)
+                tailVal = va;
+        }
+        bool hasTail = tailVal !is null;
+        long tailLines = 0;
+        if (hasTail)
+        {
+            if (tailVal.type == JSONType.true_ || tailVal.type == JSONType.false_)
+                return "error: tail_lines must be an integer line count, not a boolean";
+            if (coerceInt(*tailVal, "tail_lines", tailLines) !is null)
+                return "error: tail_lines must be an integer line count";
+        }
+        if (hasTail && argOf(args, "offset") !is null)
+        {
+            if (tailLines > 1)
+                return format(
+                    "error: cannot combine 'offset' and 'tail_lines'. "
+                        ~ "To read the last %s lines, drop 'offset' and keep tail_lines=%s. "
+                        ~ "To paginate forward from line %s, drop 'tail_lines' and keep offset=%s.",
+                    tailLines, tailLines, offset, offset);
+            hasTail = false;
+        }
+        else if (hasTail)
+            offset = 1;
+        return readFile(filePath, ctx, offset, limit, hasTail ? tailLines : -1);
+
+    case "write_file":
+        string filePath;
+        if (auto err = requireStr(args, name, "file_path", filePath))
+            return err;
+        auto c = argOf(args, "content");
+        bool hasContent = c !is null && c.type != JSONType.null_;
+        auto mv = argOf(args, "move_from");
+        string moveFrom;
+        if (mv !is null && mv.type != JSONType.null_)
+        {
+            if (mv.type != JSONType.string)
+                return typeErr(name, "move_from", "a string");
+            moveFrom = mv.str;
+        }
+        return writeFile(filePath, hasContent ? *c : JSONValue.init, hasContent, moveFrom, ctx);
+
+    case "edit_file":
+        string filePath, oldString, newString;
+        if (auto err = requireStr(args, name, "file_path", filePath))
+            return err;
+        if (auto err = requireStr(args, name, "old_string", oldString))
+            return err;
+        if (auto err = requireStr(args, name, "new_string", newString))
+            return err;
+        auto ra = argOf(args, "replace_all");
+        bool replaceAll = ra !is null && isTruthy(*ra);
+        long lineNumber = 0;
+        auto ln = argOf(args, "line_number");
+        if (ln !is null && ln.type != JSONType.null_)
+            if (auto err = coerceInt(*ln, "line_number", lineNumber))
+                return err;
+        string checksum;
+        auto cs = argOf(args, "checksum");
+        if (cs !is null && cs.type == JSONType.string)
+            checksum = cs.str;
+        return editFile(filePath, oldString, newString, ctx, replaceAll, lineNumber, checksum);
+
+    case "delete_file":
+        string filePath;
+        if (auto err = requireStr(args, name, "file_path", filePath))
+            return err;
+        return deleteFile(filePath, ctx, toolCallId);
+
+    case "list_files":
+        string pattern;
+        if (auto err = requireStr(args, name, "pattern", pattern))
+            return err;
+        auto path = optionalStr(args, "path", defaultReadPath);
+        return listFiles(pattern, path, ctx);
+
+    case "grep":
+        string pattern;
+        if (auto err = requireStr(args, name, "pattern", pattern))
+            return err;
+        auto path = optionalStr(args, "path", defaultReadPath);
+        auto include = optionalStr(args, "include", "");
+        auto ci = argOf(args, "case_insensitive");
+        bool caseInsensitive = ci !is null && isTruthy(*ci);
+        long contextLines = 0;
+        auto cl = argOf(args, "context_lines");
+        if (cl !is null && cl.type != JSONType.null_)
+            if (auto err = coerceInt(*cl, "context_lines", contextLines))
+                return err;
+        return grep(pattern, path, ctx, include, caseInsensitive, contextLines);
+
+    default:
+        return unknownTool(name);
+    }
+}
+
+version (unittest)
+{
+    import std.uuid : randomUUID;
+
+    import std.algorithm : canFind;
+    import std.file : tempDir;
+    import std.json : parseJSON;
+
+    /// Empty JSON object: the args value a dispatch call sees when the
+    /// model sent no arguments at all.
+    private JSONValue jobj()
+    {
+        return parseJSON("{}");
+    }
+
+    /// std.file.read returns void[]; test text through a trusted hop so
+    /// -preview=safer allows the cast.
+    private string readText(const(string) path) @trusted
+    {
+        return cast(string) read(path);
+    }
+
+    /// Fresh scratch workspace; caller cleans up with cleanupScratch.
+    private string scratchDir()
+    {
+        auto dir = buildPath(tempDir(), "mbaete-tools-" ~ randomUUID().toString.replace("-", ""));
+        mkdirRecurse(dir);
+        return realPathOf(dir);
+    }
+
+    private void cleanupScratch(const(string) dir)
+    {
+        try
+            rmdirRecurse(dir);
+        catch (Exception)
+        {
+        }
+    }
+
+    @("schemas advertise the six tools")
+    unittest
+    {
+        auto json = parseJSON(toolSchemas().toJSON());
+        assert(json.type == JSONType.array);
+        assert(json.array.length == availableTools.length);
+        string[] names;
+        foreach (tool; json.array)
+        {
+            auto fn = tool["function"];
+            names ~= fn["name"].str;
+            auto parameters = fn["parameters"];
+            assert(parameters["type"].str == "object");
+            foreach (req; parameters["required"].array)
+                assert(req.str in parameters["properties"].object);
+        }
+        foreach (n; availableTools)
+            assert(names.canFind(n));
+    }
+
+    @("read_file numbers lines, paginates and appends a checksum")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "f.txt"), "one\ntwo\nthree\n");
+
+        JSONValue a;
+        a["file_path"] = JSONValue("f.txt");
+        auto full = dispatch("read_file", a, ctx);
+        assert(full.canFind("1: one"));
+        assert(full.canFind("3: three"));
+        assert(full.canFind("[checksum=" ~ checksumOf(cast(const(ubyte)[]) "one\ntwo\nthree\n")));
+
+        a["offset"] = JSONValue(2);
+        auto rest = dispatch("read_file", a, ctx);
+        assert(!rest.canFind("1: one"));
+        assert(rest.canFind("2: two"));
+
+        JSONValue b;
+        b["file_path"] = JSONValue("f.txt");
+        b["limit"] = JSONValue(1);
+        auto windowed = dispatch("read_file", b, ctx);
+        assert(windowed.canFind("[2 more lines, use offset=2 to continue]"));
+
+        JSONValue t;
+        t["file_path"] = JSONValue("f.txt");
+        t["tail_lines"] = JSONValue(2);
+        auto tail = dispatch("read_file", t, ctx);
+        assert(tail.canFind("2: two") && tail.canFind("3: three"));
+        assert(!tail.canFind("1: one"));
+    }
+
+    @("read_file argument guards")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "f.txt"), "x\n");
+
+        auto noPath = dispatch("read_file", jobj(), ctx);
+        assert(noPath == "error: tool 'read_file' raised KeyError: 'file_path'");
+
+        JSONValue a;
+        a["file_path"] = JSONValue("f.txt");
+        a["offset"] = JSONValue(true);
+        assert(dispatch("read_file", a, ctx) == "error: offset must be an integer, not a boolean");
+
+        JSONValue c;
+        c["file_path"] = JSONValue("f.txt");
+        c["tail_lines"] = JSONValue(true);
+        assert(dispatch("read_file", c, ctx)
+            == "error: tail_lines must be an integer line count, not a boolean");
+
+        JSONValue d;
+        d["file_path"] = JSONValue("f.txt");
+        d["offset"] = JSONValue(2);
+        d["tail_lines"] = JSONValue(3);
+        assert(dispatch("read_file", d, ctx).canFind("cannot combine 'offset' and 'tail_lines'"));
+
+        JSONValue m;
+        m["file_path"] = JSONValue("missing.txt");
+        assert(dispatch("read_file", m, ctx).canFind("path does not exist"));
+    }
+
+    @("write_file writes, moves and refuses contradictory modes")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+
+        JSONValue a;
+        a["file_path"] = JSONValue("out.txt");
+        a["content"] = JSONValue("hello");
+        auto wrote = dispatch("write_file", a, ctx);
+        assert(wrote.canFind("Wrote 5 bytes to out.txt"));
+        assert(readText(buildPath(dir, "out.txt")) == "hello");
+
+        JSONValue both;
+        both["file_path"] = JSONValue("out.txt");
+        both["content"] = JSONValue("x");
+        both["move_from"] = JSONValue("other.txt");
+        assert(dispatch("write_file", both, ctx).canFind("mutually exclusive"));
+
+        JSONValue neither;
+        neither["file_path"] = JSONValue("out.txt");
+        assert(dispatch("write_file", neither, ctx).canFind("requires exactly one"));
+
+        write(buildPath(dir, "from.txt"), "payload");
+        JSONValue mv;
+        mv["file_path"] = JSONValue("to.txt");
+        mv["move_from"] = JSONValue("from.txt");
+        auto moved = dispatch("write_file", mv, ctx);
+        assert(moved.canFind("Moved from.txt -> to.txt"));
+        assert(!exists(buildPath(dir, "from.txt")));
+        assert(readText(buildPath(dir, "to.txt")) == "payload");
+    }
+
+    @("edit_file replaces, verifies checksums and protects the project config")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "e.txt"), "hello world\n");
+        auto bytes = cast(const(ubyte)[]) "hello world\n";
+
+        JSONValue a;
+        a["file_path"] = JSONValue("e.txt");
+        a["old_string"] = JSONValue("world");
+        a["new_string"] = JSONValue("there");
+        a["checksum"] = JSONValue(checksumOf(bytes));
+        auto edited = dispatch("edit_file", a, ctx);
+        assert(edited.canFind("Edited e.txt"));
+        assert(readText(buildPath(dir, "e.txt")) == "hello there\n");
+
+        JSONValue bad;
+        bad["file_path"] = JSONValue("e.txt");
+        bad["old_string"] = JSONValue("there");
+        bad["new_string"] = JSONValue("gone");
+        bad["checksum"] = JSONValue("deadbeef");
+        assert(dispatch("edit_file", bad, ctx).canFind("checksum mismatch"));
+
+        JSONValue miss;
+        miss["file_path"] = JSONValue("e.txt");
+        miss["old_string"] = JSONValue("absent text");
+        miss["new_string"] = JSONValue("x");
+        auto notFound = dispatch("edit_file", miss, ctx);
+        assert(notFound.canFind("error: edit_file:"));
+        assert(notFound.canFind("old_string not found"));
+
+        write(buildPath(dir, projectConfigFileName), "x = 1\n");
+        JSONValue prot;
+        prot["file_path"] = JSONValue(projectConfigFileName);
+        prot["old_string"] = JSONValue("x = 1");
+        prot["new_string"] = JSONValue("x = 2");
+        assert(dispatch("edit_file", prot, ctx).canFind("must never be modified"));
+    }
+
+    @("delete_file trashes files and refuses directories")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "gone.txt"), "bye");
+        mkdirRecurse(buildPath(dir, "sub"));
+
+        JSONValue a;
+        a["file_path"] = JSONValue("gone.txt");
+        auto trashed = dispatch("delete_file", a, ctx, "call-42");
+        assert(trashed.canFind("Trashed gone.txt -> .mbaete/trash/"));
+        assert(!exists(buildPath(dir, "gone.txt")));
+        auto index = readText(buildPath(dir, runtimeDirName, trashDirName, trashIndexName));
+        assert(index.canFind("call-42"));
+        assert(index.canFind("gone.txt"));
+
+        JSONValue d;
+        d["file_path"] = JSONValue("sub");
+        assert(dispatch("delete_file", d, ctx).canFind("is a directory"));
+    }
+
+    @("list_files matches globs and rejects unsafe patterns")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        mkdirRecurse(buildPath(dir, "src"));
+        write(buildPath(dir, "src", "a.d"), "void a() {}\n");
+        write(buildPath(dir, "src", "b.txt"), "note\n");
+        write(buildPath(dir, "root.md"), "# root\n");
+
+        JSONValue a;
+        a["pattern"] = JSONValue("**/*.d");
+        auto listed = dispatch("list_files", a, ctx);
+        assert(listed.canFind("src/a.d"));
+        assert(!listed.canFind("b.txt"));
+
+        JSONValue up;
+        up["pattern"] = JSONValue("../x");
+        assert(dispatch("list_files", up, ctx).canFind("contains '..'"));
+
+        // absolute glob: split into root + pattern, then the sandbox refuses it
+        JSONValue abs;
+        abs["pattern"] = JSONValue("/etc/*.conf");
+        assert(dispatch("list_files", abs, ctx).canFind("outside base directory"));
+    }
+
+    @("grep filters by include, folds case and marks context")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "code.d"), "first needle\nplain line\nsecond needle\n");
+        write(buildPath(dir, "notes.txt"), "needle in txt\n");
+
+        JSONValue a;
+        a["pattern"] = JSONValue("needle");
+        a["include"] = JSONValue("*.d");
+        auto found = dispatch("grep", a, ctx);
+        assert(found.canFind("Found 2 matches"));
+        assert(found.canFind("code.d"));
+        assert(!found.canFind("notes.txt"));
+
+        // no include here: case folding hits both files, 2 + 1 lines
+        JSONValue ci;
+        ci["pattern"] = JSONValue("NEEDLE");
+        ci["case_insensitive"] = JSONValue(true);
+        assert(dispatch("grep", ci, ctx).canFind("Found 3 matches"));
+
+        JSONValue plain;
+        plain["pattern"] = JSONValue("NEEDLE");
+        assert(dispatch("grep", plain, ctx).canFind("No matches found."));
+
+        JSONValue ctxLines;
+        ctxLines["pattern"] = JSONValue("needle");
+        ctxLines["include"] = JSONValue("*.d");
+        ctxLines["context_lines"] = JSONValue(1);
+        auto withCtx = dispatch("grep", ctxLines, ctx);
+        assert(withCtx.canFind("<<<"));
+        assert(withCtx.canFind("plain line"));
+
+        JSONValue absInc;
+        absInc["pattern"] = JSONValue("needle");
+        absInc["include"] = JSONValue("/etc/*");
+        assert(dispatch("grep", absInc, ctx).canFind("must be relative"));
+
+        JSONValue bad;
+        bad["pattern"] = JSONValue("a(");
+        assert(dispatch("grep", bad, ctx).canFind("error: invalid regex"));
+    }
+
+    @("dispatch reports unknown tools and bad argument shapes")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+
+        auto aliased = dispatch("search", jobj(), ctx);
+        assert(aliased.canFind("Did you mean 'grep'?"));
+
+        auto bogus = dispatch("frobnicate", jobj(), ctx);
+        assert(bogus.canFind("Available tools: read_file"));
+
+        auto shape = dispatch("grep", JSONValue("not an object"), ctx);
+        assert(shape.canFind("arguments must be a JSON object"));
+
+        auto missing = dispatch("list_files", jobj(), ctx);
+        assert(missing == "error: tool 'list_files' raised KeyError: 'pattern'");
+    }
+
+    @("path and glob helpers")
+    unittest
+    {
+        assert(fullGlobMatch("**/*.py", "a/b/c.py"));
+        assert(!fullGlobMatch("*.py", "a/b.py"));
+        assert(fullGlobMatch("src/**/*.ts", "src/x.ts"));
+        assert(fullGlobMatch("*", "top"));
+        assert(!fullGlobMatch("*", "a/b"));
+
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        try
+        {
+            safeResolve("../escape.txt", dir, FilesMode.sandbox);
+            assert(false, "expected PathError");
+        }
+        catch (PathError e)
+            assert(e.msg.canFind("outside base directory"));
+
+        assert(expandTilde("plain.txt") == "plain.txt");
+        assert(expandTilde("~") == environment.get(homeEnv));
+        try
+        {
+            expandTilde("~somebody/x");
+            assert(false, "expected PathError");
+        }
+        catch (PathError e)
+            assert(e.msg.canFind("~user"));
+    }
+
+    @("clipLine counts omitted characters")
+    unittest
+    {
+        string longLine;
+        foreach (i; 0 .. 2100)
+            longLine ~= 'a';
+        auto clipped = clipLine(longLine);
+        assert(clipped.length < longLine.length);
+        assert(clipped.canFind("[+100 chars]"));
+        assert(clipLine("short") == "short");
+    }
+}

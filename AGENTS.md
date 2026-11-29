@@ -1,0 +1,58 @@
+# mbaete
+
+D port of Swival, the vendored Python coding agent. Core-loop parity first: agent loop, provider client, tools, edit, session/context, config, REPL. Defer a2a/acp servers, MCP client, audit, metaskills, sandbox runtimes, secret encryption.
+
+## Reference (read-only)
+- `vendor/swival/` is a gitignored upstream clone: never edit it, never run its Makefile or pytest as project commands.
+- Behavior is defined by `vendor/swival/docs.md/` (30 files), `ChangeLog.md` (history), and `swival/agent.py` (15.7k LOC, the loop).
+- Runtime state lives in `.mbaete/` (cache.db SQLite, continue.md, repl_history): gitignored, not source.
+
+## Toolchain
+- LDC only here: `ldc2 1.43.0` (DMD frontend 2.113.0, LLVM 22.1.8) with `ldmd2`/`rdmd`, and `dub 1.42.0`, at `~/.dlang/ldc2-1.43.0/ldc2-1.43.0-linux-x86_64/bin`. dmd and gdc are not installed.
+- `ldc2 -of=` does not expand `~`; it silently writes a literal path. Always pass absolute output paths.
+- dub.json already pins `--preview=safer --preview=dip1000 --preview=rvaluerefparam` for ldc; build output lands in `build/mbaete`.
+
+## Commands (verified on this machine)
+- `dub build`, `dub build -b release-nobounds`
+- `dub test`: no `-c unittest` (that configuration does not resolve here). dub excludes the main file `source/app.d` from the test build, so put unittest blocks in non-main modules and name them with `@("name")`.
+- ASan: `DFLAGS="-g --fsanitize=address --link-defaultlib-shared" dub build --force`
+- Fuzz: `ldc2 -O1 -g --fsanitize=fuzzer,address f.d`, entry point `extern(C) int LLVMFuzzerTestOneInput(const(ubyte*) data, size_t size)`.
+- `release-betterc` only compiles code without std/GC; keep it for leaf modules (bindings, parsers).
+
+## C bindings (ImportC, verified)
+- ImportC reads C source files, not headers: write `source/c/<name>.c` containing `#include <name.h>`, then `import c.<name>;` in D. The `.di` interface is auto-generated.
+- `-I` is for D files only; pass C include paths with `-P-I<path>` or `-Xcc=<flag>`. Link system libs with `-L-l<lib>`, e.g. `ldc2 -g -I=. use.d -L-lsqlite3`.
+- Present with dev headers: sqlite3, openssl, curl, sodium. Pattern mirrors the author's bdwgc-d project (`source/c/gc.c`).
+
+## Dependencies
+Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (crypto), `mir-core`, `arsd-official:terminal` (REPL UI), SQLite via the ImportC pragma bridge `source/c/sqlite3.c` (d2sqlite3 evaluated and dropped: unused dep, no line reduction). The registry has nothing for prompt-toolkit or BM25 ranking, so hand-roll those. `vibe-d` only when/if the servers get ported. Query the registry with `https://code.dlang.org/api/packages/search?q=<term>`.
+- openai-d caveat (verified): its response deserialization is strict (mir-ion requires `usage.prompt_tokens_details.audio_tokens`), so llama-swap replies fail `chatCompletion`. Keep its `ChatMessage`/`chatCompletionRequest` structs but POST directly with `std.net.curl` (`HTTP()`: a bare `HTTP http;` has a null handle; `post(url, body, http)`; `HTTP.Method.post` nested; `addRequestHeader`) and parse `choices[0].message.content` with `std.json`. Serialize requests with `mir.ser.json.serializeJson` (mir-core 1.7.4 has no `mir.json`). Default model `qwen3.6-35b-a3b` over `OPENAI_API_BASE=http://127.0.0.1:8080/v1`; llama-swap lists `bonsai-2-27b` first but its server fails to start.
+
+## Port map
+- `swival/agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; context assembly TBD in `source/agent.d` when prompt/state land)
+- litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
+- `swival/tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
+- CLI flags per `swival --help`: `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
+- `swival/session.py` + SQLite cache -> `source/session.d`
+- `swival/config.py` (XDG_CONFIG_HOME, `.swival/`) -> `source/config.d`
+- `swival/fmt.py` + `repl_ui.py` -> `source/ui.d`
+- `swival/tokens.py` tiktoken -> no D port; vendor cl100k data or reuse the fallback heuristic in tokens.py
+- Deferred: `a2a_*`, `acp_server`, `mcp_client`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
+- Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)
+
+## Conventions
+- No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.
+- No magic strings or numbers: named constants for env vars (`MBETE_ENCRYPT_KEY` when secrets land), tool names, cache paths.
+- Doc comments: terse `///`; multiline blocks use `/++ ... ++/` (DDoc).
+- Structs by value for data; classes only where polymorphism/identity needs reference semantics (GC default, or malloc/free when nogc).
+- Tests: inline `unittest` blocks with `@("name")`; run via `dub test`.
+- Verify writes landed: after an edit/write tool result, check `stat -c '%y'` + grep; if the file is unchanged, redo it via a shell python heredoc.
+- GC tuning is runtime: `--DRT-gcopt=minPoolSize:16 profile:1` (see dunjs docs/gc-tuning.md).
+
+## License
+mbaete is Apache-2.0, Swival is MIT; compatible, but keep MIT attribution where code is ported verbatim.
+
+## Extra references
+- bounded-array gist (nogc fixed-capacity buffer, MIT): https://gist.github.com/kassane/ff9b05c2a5b3fa7d8a6ae30881dac08a. Vendor `source/bounded_array.d` when REPL history/session slicing lands (needs drop-oldest eviction, which the raw type lacks).
+- LDC + ASan: https://johanengelen.github.io/posts/2017-12-25-ldc-and-addresssanitizer/ ; fuzzing: https://johanengelen.github.io/posts/2018-01-14-fuzzing-with-ldc/
+- Author's LDC build conventions (dunjs): build.md/dev.md under .claude/commands, docs/research/advanced-d-llvm-evaluation.md, docs/gc-tuning.md. PGO and `--ir2obj-cache` recipes there; trap: `--mcpu` with an empty feature list is broken (ldc#4919).

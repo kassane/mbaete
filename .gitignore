@@ -17,8 +17,13 @@
 # DUB
 .dub
 docs.json
+dub.selections.json
 __dummy.html
 docs/
+build/
+vendor/
+.mbaete/
+.opencode/
 
 # Code coverage
 *.lst

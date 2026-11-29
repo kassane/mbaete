@@ -1,0 +1,87 @@
+{
+	"name": "mbaete",
+	"version": "0.0.1",
+	"description": "open-source CLI coding agent",
+	"license": "Apache-2.0",
+	"targetPath": "build",
+	"targetType": "executable",
+	"authors": [
+		"kassane"
+	],
+	"dflags-ldc": [
+		"--verrors-context",
+		"--preview=safer",
+		"--preview=dip1000",
+		"--preview=rvaluerefparam",
+		"--preview=in",
+		"--preview=fieldwise",
+		"--preview=systemVariables",
+		"--preview=fixImmutableConv"
+	],
+	"dflags-dmd": [
+		"-verrors=context",
+		"-preview=safer",
+		"-preview=dip1000",
+		"-preview=rvaluerefparam",
+		"-preview=in",
+		"-preview=fieldwise",
+		"-preview=systemVariables",
+		"-preview=fixImmutableConv"
+	],
+	"libs": [
+		"sqlite3"
+	],
+	"dflags-gdc": [
+		"-fpreview=safer",
+		"-fpreview=dip1000",
+		"-fpreview=rvaluerefparam",
+		"-fpreview=in",
+		"-fpreview=fieldwise",
+		"-fpreview=systemVariables",
+		"-fpreview=fixImmutableConv"
+	],
+	"dependencies": {
+		"openai-d": "~>0.9.0",
+		"toml": "~>2.0.1"
+	},
+	"buildTypes": {
+		"debug": {
+			"buildOptions": [
+				"debugMode",
+				"debugInfo",
+				"debugInfoC"
+			]
+		},
+		"unittest": {
+			"buildOptions": [
+				"debugMode",
+				"debugInfo",
+				"unittests"
+			]
+		},
+		"release": {
+			"buildOptions": [
+				"releaseMode",
+				"inline",
+				"optimize"
+			]
+		},
+		"release-nobounds": {
+			"buildOptions": [
+				"releaseMode",
+				"inline",
+				"noBoundsCheck",
+				"optimize"
+			]
+		},
+		"release-betterc": {
+			"buildOptions": [
+				"releaseMode",
+				"inline",
+				"noBoundsCheck",
+				"optimize",
+				"betterC"
+			]
+		}
+	}
+}
