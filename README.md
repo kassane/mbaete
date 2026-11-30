@@ -2,12 +2,16 @@
 
 A YAGNI coding agent for open models, in D.
 
-The name is Tupi: `mba'e` is the thing that is not people, and `ete` is
-true. The language folds that noun into verbs, so `mba'eapo` means to
-work, literally *something-do*, and `mba'erexa` means prescient,
-literally *something-see*. That is the job here: see the repo, do the
-work, report what is true. Nothing else is on the menu until the loop
-needs it.
+The name is Guarani with the apostrophe knocked off: `mba'ete`, the
+genuine thing. `-te` is also the intensifier, the piece that turns
+`mba'éte` into *a great thing*. One letter away stands `mbarete`,
+which means strong; not this one.
+
+`mba'e` is a thing, everything that is not a person, and Guarani bolts
+it onto verbs: `mba'e-apo` is to do things (work), `mba'e-rexa` is to
+see things (one who foretells).
+
+See the repo, do the work, report what is true. Very much indeed.
 
 ## What works
 
@@ -29,6 +33,11 @@ needs it.
   which beats global `config.toml`, which beats defaults.
 - A response cache. An identical conversation answers from
   `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
+- Bounded context. A request that would crowd the model window goes out
+  shrunken: old tool results first, then old turns, while the current
+  turn stays whole. Nothing is deleted; held-back messages come back
+  when there is room. `context_window` in config (default 32768 tokens)
+  sets the window.
 
 ## Not yet
 
@@ -48,6 +57,6 @@ Output lands in `build/mbaete`.
     ./build/mbaete --help     # flags, defaults, and filesystem scopes
 
 Talks to an OpenAI-compatible server: `OPENAI_API_BASE` (default
-`http://127.0.0.1:8080/v1`), `OPENAI_API_KEY`, `MBETE_MODEL` (default
+`http://127.0.0.1:8080/v1`), `OPENAI_API_KEY`, `MBAETE_MODEL` (default
 `qwen3.6-35b-a3b`). Project config: `mbaete.toml`; state: `.mbaete/`.
 Apache-2.0.
