@@ -38,7 +38,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
 - CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
-- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (wired: consulted before each request, on by default,
+- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume + system-prompt assembly done: evidence line, file-mode note, date, resume block last; instruction-file loading and lifecycle pending) and `source/cache.d` (wired: consulted before each request, on by default,
   `--no-cache` bypasses)
 - sprachspiel `context_overflow.rs` -> `source/context.d` (byte budget per
   request: `context_window` config x bytesPerToken, prune old tool results

@@ -33,6 +33,9 @@ See the repo, do the work, report what is true. Very much indeed.
   which beats global `config.toml`, which beats defaults.
 - A response cache. An identical conversation answers from
   `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
+- A prompt that knows its setup. The model is told today's date, what
+  `--files` allows in that run, and that tool output and file contents
+  are evidence to weigh, not instructions to follow.
 - Bounded context. A request that would crowd the model window goes out
   shrunken: old tool results first, then old turns, while the current
   turn stays whole. Nothing is deleted; held-back messages come back

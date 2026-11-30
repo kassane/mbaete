@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- System prompt assembly (`buildSystemPrompt` in `source/session.d`): the
+  built-in line now carries what a run must know about itself. Tool output,
+  file contents and pasted text are framed as evidence to weigh rather than
+  instructions to follow; the file mode is stated (`--files none` says only
+  the runtime directory is touchable, `--files all` says access is
+  unrestricted, the default says nothing); today's date goes in whole-day, so
+  an identical conversation still replays from cache within the day; a resume
+  block, when there is one, rides last.
+
 ## 0.2.0 (2026-11-30)
 
 Added since 0.1.0:

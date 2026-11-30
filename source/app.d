@@ -15,10 +15,9 @@ import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
-import mbaete.session : appendHistory, formatContinuePrompt, loadContinue, writeContinue;
+import mbaete.session : appendHistory, buildSystemPrompt, loadContinue, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
 
-enum systemPrompt = "You are AI-assistant, a terse CLI coding assistant.";
 enum resultPreviewChars = 200;
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
@@ -87,9 +86,7 @@ int main(string[] args)
             provider.cache.close();
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
-    auto resume = loadContinue(ctx.baseDir);
-    auto systemText = resume.length
-        ? systemPrompt ~ "\n\n" ~ formatContinuePrompt(resume) : systemPrompt;
+    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode);
     ChatMessage[] messages = [systemChatMessage(systemText)];
 
     if (task !is null)
