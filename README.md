@@ -29,8 +29,9 @@ See the repo, do the work, report what is true. Very much indeed.
   on the same read.
 - Thinking-marker cleanup, so leaked reasoning tags never reach your
   terminal or your history.
-- A layout you can follow. A session opens with the wordmark and a
-  line saying what is running and how much room it has; every turn
+- A layout you can follow. A session opens with the wordmark reflected
+  on its horizon and a line saying what is running and how much room it
+  has; every turn
   opens with a context gauge (`turn 2 ████████░░░░░░░░░░░░ 579/30768
   tok`) that turns yellow and then red as the window fills; tool calls
   print as `▶ name` with `✓ name 0.3s` when they land, and answers sit

@@ -5,8 +5,9 @@
 Added:
 
 - Terminal presentation (`source/ui.d`): a session opens with the
-  ramped wordmark over a rule, then a line saying what is running, how
-  much room it has and how to leave. Every turn opens with a context
+  ramped wordmark standing on a dim horizon, reflected below it and
+  thinning as it leaves the surface, then a line saying what is running,
+  how much room it has and how to leave. Every turn opens with a context
   gauge (`turn 2 ████████░░░░░░░░░░░░ 579/30768 tok`) that runs green,
   then yellow, then red as the window fills. Tool calls print as a marker
   and name with their arguments underneath, their results come back

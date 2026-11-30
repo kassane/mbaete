@@ -20,7 +20,7 @@ unless the stream is a terminal, NO_COLOR is unset and TERM is not
 dumb (no-color.org). Symbols stay in the output either way, so a
 captured log of a colored session still reads.
 
-The layout is our own: a ramped wordmark, a context gauge opening
+The layout is our own: a wordmark reflected on its horizon, a context gauge opening
 each turn, a call marked and its result dimmed, and a bar on model
 text. Spinners and markdown rendering wait for a live display and a
 renderer.
@@ -60,6 +60,9 @@ enum toolArgsChars = 160;
 enum resultPreviewChars = 200;
 /// Width of the wordmark, which sets the color ramp's span.
 enum logoWidth = 35;
+/// Densities of the wordmark's reflection, nearest the horizon first:
+/// the mirror thins the way a reflection leaves the surface it stands on.
+enum string[] reflectionShades = ["▓", "▒"];
 /// Seconds in one millisecond, for the elapsed-time line.
 enum millisPerSecond = 1000;
 
@@ -78,8 +81,8 @@ private struct Rgb
     ubyte r, g, b;
 }
 
-private enum rampFrom = Rgb(0x22, 0xd3, 0xee); // cyan
-private enum rampTo = Rgb(0xe8, 0x79, 0xf9); // magenta
+private enum rampFrom = Rgb(0xe0, 0x54, 0x2b); // urucum, annatto red
+private enum rampTo = Rgb(0xf3, 0xc2, 0x50); // wattle gold
 
 /// The wordmark, block letters, one row per line.
 private static immutable string[] logo = [
@@ -110,31 +113,69 @@ bool colorFor(File stream)
     return isTerminal(stream);
 }
 
-/// The wordmark, ramped across its width, with the rule that frames
-/// it. The rule is dim: the art carries the color, the frame holds it.
+/// The wordmark standing on its horizon, ramped across its width, with
+/// the reflection that thins as it leaves that surface. The horizon is
+/// dim: the art carries the color, the line holds it.
 string banner(const bool color)
 {
-    const rule = paint(ansiDim, "\u2500".replicate(logoWidth), color);
-    if (!color)
-        return logo.join("\n") ~ "\n" ~ rule;
+    const horizon = paint(ansiDim, "\u2500".replicate(logoWidth), color);
     string[] rows;
     foreach (const row; logo)
+        rows ~= rampRow(row, color);
+    rows ~= horizon;
+    foreach (const k; 0 .. reflectionShades.length)
+        rows ~= reflectionRow(logo[$ - 1 - k], reflectionShades[k], color);
+    return rows.join("\n");
+}
+
+/// One row of the wordmark: each block carries its column's color, the
+/// gaps stay blank.
+private string rampRow(const(string) row, const bool color)
+{
+    if (!color)
+        return row;
+    string line;
+    size_t col;
+    foreach (const dchar ch; row)
     {
-        string line;
-        foreach (const col, const ch; row)
+        if (ch == ' ')
         {
-            if (ch == ' ')
-            {
-                line ~= ' ';
-                continue;
-            }
+            line ~= ' ';
+        }
+        else
+        {
             const c = ramp(col);
             line ~= format("\033[38;2;%s;%s;%sm%s%s", c.r, c.g, c.b, ch, ansiReset);
         }
-        rows ~= line;
+        col++;
     }
-    rows ~= rule;
-    return rows.join("\n");
+    return line;
+}
+
+/// One row of the reflection: the mirrored blocks in a density that
+/// thins with distance from the horizon, dimmed against the wordmark.
+private string reflectionRow(const(string) src, const(string) shade, const bool color)
+{
+    string line;
+    size_t col;
+    foreach (const dchar ch; src)
+    {
+        if (ch == ' ')
+        {
+            line ~= ' ';
+        }
+        else if (!color)
+        {
+            line ~= shade;
+        }
+        else
+        {
+            const c = ramp(col);
+            line ~= format("\033[2;38;2;%s;%s;%sm%s%s", c.r, c.g, c.b, shade, ansiReset);
+        }
+        col++;
+    }
+    return line;
 }
 
 /// The line under the wordmark: what is running, how much room it has,
@@ -307,11 +348,19 @@ version (unittest)
         const plain = banner(false);
         assert(plain.canFind("█"));
         assert(!plain.canFind("\033"));
-        assert(plain.splitLines.length == 7);
-        assert(plain.splitLines[6] == "\u2500".replicate(logoWidth));
+        // six rows of letters, the horizon, then the reflection
+        const lines = plain.splitLines;
+        assert(lines.length == 6 + 1 + reflectionShades.length);
+        assert(lines[6] == "\u2500".replicate(logoWidth));
+        // the mirror carries the shape of the word, densest at the horizon
+        assert(lines[7].canFind("▓") && lines[8].canFind("▒"));
+        assert(lines[7].length == lines[5].length);
+        assert(lines[8].length == lines[4].length);
         const ramped = banner(true);
         assert(ramped.canFind("\033[38;2;"));
         assert(ramped.canFind("\033[0m"));
+        // the reflection is dimmed against the wordmark
+        assert(ramped.canFind("\033[2;38;2;"));
     }
 
     @("a stream that is not a terminal gets no color")
