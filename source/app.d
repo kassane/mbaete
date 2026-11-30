@@ -6,9 +6,10 @@ import std.process : environment;
 import std.stdio;
 import std.file : getcwd;
 import std.string : indexOf, strip;
+import std.net.curl : HTTPStatusException;
 import openai;
 import mbaete.cache : openCache;
-import mbaete.context : budgetFor, fitRequest;
+import mbaete.context : FittedRequest, budgetFor, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
@@ -19,6 +20,9 @@ import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchema
 
 enum systemPrompt = "You are AI-assistant, a terse CLI coding assistant.";
 enum resultPreviewChars = 200;
+/// A refused request retries once at a quarter of the budget, leaving
+/// fitRequest room to cut before it sends again.
+enum contextRetryDivisor = 4;
 /// REPL prompt prefix for model text; task mode uses none.
 enum echoPrefix = "model> ";
 
@@ -191,12 +195,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
-        auto request = fitRequest(messages, contextBudget);
-        if (request.prunedResults || request.droppedMessages || !request.fits)
-            view.progress.writeln("context> ", request.prunedResults,
-                " tool results pruned, ", request.droppedMessages,
-                " messages held back", request.fits ? "" : "; still over budget");
-        auto reply = provider.chat(request.messages, schemas);
+        auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content)
             : stripLeakedHeads(reply.content);
 
@@ -228,6 +227,42 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     }
     view.progress.writeln("error: stopped after ", maxTurns, " turns with tool calls");
     return "";
+}
+
+/++
+One chat call with its sizing. A refusal (400/413/422: a prompt longer
+than the window among the reasons) is sent once more at a quarter of the
+budget, which holds back more turns and shrinks what is left. When that
+view sizes the same as the refused one there is nothing left to cut, so
+the refusal surfaces instead of being repeated.
++/
+private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
+    JSONValue schemas, size_t contextBudget, TurnView view)
+{
+    void report(const FittedRequest fitted)
+    {
+        if (fitted.prunedResults || fitted.droppedMessages || !fitted.fits)
+            view.progress.writeln("context> ", fitted.prunedResults,
+                " tool results pruned, ", fitted.droppedMessages,
+                " messages held back", fitted.fits ? "" : "; still over budget");
+    }
+
+    auto request = fitRequest(messages, contextBudget);
+    report(request);
+    try
+        return provider.chat(request.messages, schemas);
+    catch (HTTPStatusException e)
+    {
+        if (!isRejectedRequest(e.status))
+            throw e;
+        auto smaller = fitRequest(messages, contextBudget / contextRetryDivisor);
+        if (estimateBytes(smaller.messages) == estimateBytes(request.messages))
+            throw e; // nothing left to cut; the refusal would repeat
+        report(smaller);
+        view.progress.writeln("context> request refused (", e.status,
+            "), one retry with a smaller view");
+        return provider.chat(smaller.messages, schemas);
+    }
 }
 
 /// Dispatch one call. Malformed argument JSON becomes an error result the

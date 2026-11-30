@@ -43,7 +43,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - sprachspiel `context_overflow.rs` -> `source/context.d` (byte budget per
   request: `context_window` config x bytesPerToken, prune old tool results
   200->40 tokens, hold back middle turns oldest-first, non-destructive view;
-  prompt-too-long retry and Layer-1/2 summarization NOT ported)
+  a 400/413/422 refusal retries once at a quarter budget, taken at
+  face value (no body read); Layer-1/2 summarization NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d`
 - `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there

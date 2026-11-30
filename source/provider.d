@@ -132,6 +132,23 @@ bool pickSanitize(bool flag, bool configValue)
     return flag || configValue;
 }
 
+/// Refusal statuses: the request itself was turned down.
+private enum httpBadRequest = 400;
+private enum httpPayloadTooLarge = 413;
+private enum httpUnprocessableEntity = 422;
+
+/++
+True when the server refused the request itself, a prompt longer than the
+model window among the reasons. Worth one attempt at a smaller size; the
+response body is not read on failure, so the refusal is taken at face
+value. Authentication, rate limits and server errors are not this.
++/
+bool isRejectedRequest(int status)
+{
+    return status == httpBadRequest || status == httpPayloadTooLarge
+        || status == httpUnprocessableEntity;
+}
+
 /++
 Shape a stored assistant message back into a completion body, so a cache
 hit goes through the same parse path as a live response.
@@ -225,6 +242,16 @@ private ChatReply parseReply(const(JSONValue) value)
 
 version (unittest)
 {
+    @("isRejectedRequest flags refusals, not other failures")
+    unittest
+    {
+        assert(isRejectedRequest(httpBadRequest));
+        assert(isRejectedRequest(httpPayloadTooLarge));
+        assert(isRejectedRequest(httpUnprocessableEntity));
+        assert(!isRejectedRequest(401) && !isRejectedRequest(404));
+        assert(!isRejectedRequest(429) && !isRejectedRequest(500));
+    }
+
     @("parseReply reads content and tool calls")
     unittest
     {
