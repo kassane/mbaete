@@ -37,7 +37,8 @@ See the repo, do the work, report what is true. Very much indeed.
   shrunken: old tool results first, then old turns, while the current
   turn stays whole. Nothing is deleted; held-back messages come back
   when there is room. `context_window` in config (default 32768 tokens)
-  sets the window.
+  sets the window. A request the server refuses as too long goes out once
+  more at a quarter of the budget before the error surfaces.
 
 ## Not yet
 

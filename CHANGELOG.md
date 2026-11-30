@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0 (2026-11-30)
+
+Added since 0.1.0:
+
+- SQLite response cache wired in (`source/cache.d`): the loop looks up
+  every request at `.mbaete/cache.db` before it goes to the network and
+  stores the reply, so an identical conversation replays instantly. On by
+  default; `--no-cache` or `cache = false` turns it off, and a cache that
+  will not open only disables itself instead of stopping the run.
+- Bounded context (`source/context.d`): before each request the history is
+  estimated against the model window (`context_window` in config, default
+  32768 tokens). Over budget costs tool results from earlier turns first
+  (shrunk to 40 tokens plus a notice; the current turn keeps its result
+  whole), then whole turns between the first request and this one, oldest
+  first. The first turn and the current turn are never held back, and
+  nothing is deleted from the session: a held-back message comes back when
+  there is room. Counts are bytes with a 20% margin, so the budget is
+  advisory, and a request that still does not fit says so on the progress
+  line. Token counting (`source/tokens.d`) is what measures it, so its
+  byte-count fallback is no longer sitting unused.
+- One smaller retry when the server refuses a request (400, 413, 422: a
+  prompt longer than the window among the reasons): the same view goes out
+  again at a quarter of the budget, which holds back more turns and shrinks
+  what is left. When nothing is left to cut, the refusal surfaces instead of
+  being repeated.
+- Model selection reads `MBAETE_MODEL`, the name the docs print. 0.1.0 read
+  `MBETE_MODEL`, so the documented name never applied.
+
+Tests: `dub test` runs 11 modules.
+
 ## 0.1.0 (2026-11-29)
 
 Working:
@@ -27,7 +57,7 @@ Working:
   tokenizer special tokens anywhere in the answer.
 - Provider client (`source/provider.d`): OpenAI-compatible chat
   completions over `std.net.curl`, tool-call parsing included; defaults
-  to a local gateway (`OPENAI_API_BASE`, `OPENAI_API_KEY`, `MBAETE_MODEL`).
+  to a local gateway (`OPENAI_API_BASE`, `OPENAI_API_KEY`, `MBETE_MODEL`).
   `--temperature N` and `temperature` in config override the default 0.7;
   the flag wins over config.
 - Six file tools (`source/edit.d`, `source/tools.d`): `read_file`,
@@ -46,29 +76,16 @@ Working:
   deletes it, capped at 4,000 characters, with a warning past 24h old.
 - Config (`source/config.d`): env beats project `mbaete.toml`, which beats
   global `config.toml`, which beats defaults; parsed with `toml` 2.0.1.
-- SQLite response cache (`source/cache.d`): the loop looks up every
-  request at `.mbaete/cache.db` before it goes to the network and stores
-  the reply, so an identical conversation replays instantly. It is on by
-  default; `--no-cache` or `cache = false` turns it off, and a cache that
-  will not open only disables itself instead of stopping the run.
-- Bounded context (`source/context.d`): before each request the
-  history is estimated against the model window (`context_window` in
-  config, default 32768 tokens). Over budget costs tool results from
-  earlier turns first (shrunk to 40 tokens plus a notice, the current
-  turn keeps its result whole), then whole turns between the first
-  request and this one, oldest first. The first turn and the current
-  turn are never held back, and nothing is deleted from the session:
-  a held-back message comes back when there is room. Counts are bytes
-  with a 20% margin, so the budget is advisory; a request that still
-  does not fit says so on the progress line.
 - CLI (`source/cli.d`): `--help`, `--model`, `--base-url`, `--api-key`,
   `--temperature`, `--max-turns`, `--sanitize-thinking`, `--max-output-kb`,
   `--max-output-lines`, `--files {none,some,all}`, `--add-dir`,
-  `--add-dir-ro`, `--repl`, `--no-cache`. Bad numeric flags report a usage
-  error instead of crashing with a stack trace.
+  `--add-dir-ro`, `--repl`. Bad numeric flags report a usage error instead
+  of crashing with a stack trace.
 
 Built and tested, not yet wired:
 
+- SQLite response cache (`source/cache.d`) at `.mbaete/cache.db`; the
+  loop does not consult it yet.
 - Token counting (`source/tokens.d`): byte-count fallback encoder; no
   caller yet, so context assembly has no budget.
 
