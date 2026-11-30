@@ -50,7 +50,8 @@ struct Config
     string model;
     string baseUrl;
     string apiKey;
-    bool cache;
+    /// Response cache on unless config turns it off.
+    bool cache = true;
     string cacheDir;
     string configDir;
     /// Full thinking-marker sanitizer on for every run.

@@ -7,6 +7,7 @@ import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
 import mir.ser.json : serializeJson;
 import openai;
+import mbaete.cache : CacheException, CacheHit, LLMCache;
 
 enum apiKeyEnv = "OPENAI_API_KEY";
 enum apiBaseEnv = "OPENAI_API_BASE";
@@ -51,6 +52,8 @@ struct Provider
     string model;
     uint maxTokens = defaultMaxTokens;
     double temperature = defaultTemperature;
+    /// Response cache; null means every turn goes to the network.
+    LLMCache cache;
 
     /// Empty overrides fall back to env vars, then local defaults; idup
     /// stores immutable copies that legally escape the scope parameters.
@@ -72,6 +75,23 @@ struct Provider
             serializeJson(chatCompletionRequest(model, messages.dup, maxTokens, temperature)));
         if (toolsJson.type == JSONType.array)
             request["tools"] = toolsJson;
+
+        // A broken cache must not brick a run: a failed lookup, like a
+        // miss, falls through to the network.
+        if (cache !is null)
+        {
+            try
+            {
+                auto found = cache.get(request);
+                if (!found.isNull && cacheHitIsUsable(found.get))
+                    return parseReply(replyEnvelope(found.get.message,
+                        found.get.finishReason));
+            }
+            catch (CacheException)
+            {
+            }
+        }
+
         auto http = HTTP();
         http.method = HTTP.Method.post;
         http.dataTimeout = idleTimeout;
@@ -79,6 +99,18 @@ struct Provider
         http.addRequestHeader("Authorization", "Bearer " ~ apiKey);
         http.addRequestHeader("Content-Type", "application/json");
         auto value = parseJSON(post(apiBase ~ completionPath, toJSON(request), http));
+        if (cache !is null)
+        {
+            auto message = messageOf(value);
+            if (message.type == JSONType.object)
+            {
+                try
+                    cache.put(request, message, finishOf(value));
+                catch (CacheException)
+                {
+                }
+            }
+        }
         return parseReply(value);
     }
 }
@@ -98,6 +130,51 @@ double pickTemperature(double flag, double configValue)
 bool pickSanitize(bool flag, bool configValue)
 {
     return flag || configValue;
+}
+
+/++
+Shape a stored assistant message back into a completion body, so a cache
+hit goes through the same parse path as a live response.
++/
+private JSONValue replyEnvelope(JSONValue message, const string finishReason)
+{
+    JSONValue[string] choice;
+    choice["message"] = message;
+    choice["finish_reason"] = JSONValue(finishReason);
+    JSONValue[string] body;
+    body["choices"] = JSONValue([JSONValue(choice)]);
+    return JSONValue(body);
+}
+
+/// A hit is usable when it carries an object message; anything else reads
+/// as a miss.
+private bool cacheHitIsUsable(const CacheHit hit)
+{
+    return hit.message.type == JSONType.object;
+}
+
+/// The assistant message to store; null-typed when the body has none.
+private JSONValue messageOf(JSONValue value)
+{
+    if (value.type != JSONType.object)
+        return JSONValue.init;
+    auto choices = "choices" in value.object;
+    if (choices is null || choices.type != JSONType.array || choices.array.length == 0)
+        return JSONValue.init;
+    if (choices.array[0].type != JSONType.object)
+        return JSONValue.init;
+    auto message = "message" in choices.array[0].object;
+    return message is null ? JSONValue.init : *message;
+}
+
+/// finish_reason as text; empty when the provider omits it.
+private string finishOf(const JSONValue value)
+{
+    auto choices = optField(value, "choices");
+    if (choices is null || choices.type != JSONType.array || choices.array.length == 0)
+        return "";
+    auto reason = optField(choices.array[0], "finish_reason");
+    return reason !is null && reason.type == JSONType.string ? reason.str : "";
 }
 
 /// Optional field lookup: null when absent, so absent keys read as
@@ -171,6 +248,20 @@ version (unittest)
         assert(r2.toolCalls[0].name == "read_file");
         assert(r2.toolCalls[0].arguments == `{"file_path":"a.txt"}`);
         assert(r2.toolCalls[1].name == "grep");
+    }
+
+    @("a cache hit replays through the live parse path")
+    unittest
+    {
+        JSONValue message;
+        message["role"] = JSONValue("assistant");
+        message["content"] = JSONValue("cached answer");
+        const hit = parseReply(replyEnvelope(message, "stop"));
+        assert(hit.content == "cached answer");
+        assert(hit.toolCalls.length == 0);
+        assert(cacheHitIsUsable(CacheHit(message, "stop")));
+        assert(!cacheHitIsUsable(CacheHit.init));
+        assert(messageOf(JSONValue.init).type == JSONType.null_);
     }
 
     @("sampling settings resolve flag over config over default")

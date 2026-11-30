@@ -27,12 +27,13 @@ needs it.
   terminal or your history.
 - Config precedence: flags beat env, env beats project `mbaete.toml`,
   which beats global `config.toml`, which beats defaults.
+- A response cache. An identical conversation answers from
+  `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
 
 ## Not yet
 
 MCP client, a2a/acp servers, audit, secret encryption, command execution
-in a sandbox. The SQLite response cache is built and tested but the loop
-does not consult it yet.
+in a sandbox.
 
 ## Build
 

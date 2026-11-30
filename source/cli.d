@@ -33,6 +33,8 @@ struct CliOptions
     uint maxOutputKb = defaultMaxOutputBytes / 1024;
     long maxOutputLines = defaultMaxReadLines;
     bool sanitizeThinking;
+    /// Skip the response cache even when config enables it.
+    bool noCache;
     FilesMode filesMode = FilesMode.sandbox;
     string[] addDirs;
     string[] addDirRo;
@@ -63,6 +65,7 @@ CliOptions parseCli(string[] args)
             "max-turns", "maximum agent loop iterations", &opts.maxTurns,
             "sanitize-thinking", "strip leaked thinking markers from answers",
             &opts.sanitizeThinking,
+            "no-cache", "skip the SQLite response cache", &opts.noCache,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -140,6 +143,7 @@ Provider and model:
 Agent:
   --max-turns N           maximum agent loop iterations (default: 200)
   --sanitize-thinking     strip leaked thinking markers from answers
+  --no-cache               skip the SQLite response cache
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -173,6 +177,7 @@ version (unittest)
         assert(o.addDirs.length == 0 && o.addDirRo.length == 0);
         assert(o.positional.length == 0);
         assert(!o.sanitizeThinking);
+        assert(!o.noCache);
         assert(isNaN(o.temperature));
     }
 
@@ -195,6 +200,13 @@ version (unittest)
         assert(o.sanitizeThinking);
         assert(o.addDirs == ["/tmp/a", "/tmp/b"]);
         assert(o.addDirRo == ["/tmp/ro"]);
+    }
+
+    @("cli maps the no-cache bypass")
+    unittest
+    {
+        assert(parseCli(["m", "--no-cache"]).noCache);
+        assert(!parseCli(["m"]).noCache);
     }
 
     @("cli maps the files vocabulary")

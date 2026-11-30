@@ -7,6 +7,7 @@ import std.stdio;
 import std.file : getcwd;
 import std.string : indexOf, strip;
 import openai;
+import mbaete.cache : openCache;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
@@ -65,6 +66,19 @@ int main(string[] args)
     }
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
+
+    // The response cache opens once per run. One that will not open must
+    // not stop the run: the failure only disables caching.
+    if (!opts.noCache && cfg.cache)
+    {
+        try
+            provider.cache = openCache(ctx.baseDir, cfg.cacheDir);
+        catch (Exception e)
+            stderr.writeln("cache disabled: ", e.msg);
+    }
+    scope (exit)
+        if (provider.cache !is null)
+            provider.cache.close();
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
     auto resume = loadContinue(ctx.baseDir);

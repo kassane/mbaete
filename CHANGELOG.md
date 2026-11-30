@@ -46,16 +46,19 @@ Working:
   deletes it, capped at 4,000 characters, with a warning past 24h old.
 - Config (`source/config.d`): env beats project `mbaete.toml`, which beats
   global `config.toml`, which beats defaults; parsed with `toml` 2.0.1.
+- SQLite response cache (`source/cache.d`): the loop looks up every
+  request at `.mbaete/cache.db` before it goes to the network and stores
+  the reply, so an identical conversation replays instantly. It is on by
+  default; `--no-cache` or `cache = false` turns it off, and a cache that
+  will not open only disables itself instead of stopping the run.
 - CLI (`source/cli.d`): `--help`, `--model`, `--base-url`, `--api-key`,
   `--temperature`, `--max-turns`, `--sanitize-thinking`, `--max-output-kb`,
   `--max-output-lines`, `--files {none,some,all}`, `--add-dir`,
-  `--add-dir-ro`, `--repl`. Bad numeric flags report a usage error instead
-  of crashing with a stack trace.
+  `--add-dir-ro`, `--repl`, `--no-cache`. Bad numeric flags report a usage
+  error instead of crashing with a stack trace.
 
 Built and tested, not yet wired:
 
-- SQLite response cache (`source/cache.d`) at `.mbaete/cache.db`; the
-  loop does not consult it yet.
 - Token counting (`source/tokens.d`): byte-count fallback encoder; no
   caller yet, so context assembly has no budget.
 

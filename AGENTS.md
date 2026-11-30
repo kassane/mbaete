@@ -38,7 +38,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
 - CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
-- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (done, not yet consulted by the loop)
+- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (wired: consulted before each request, on by default,
+  `--no-cache` bypasses)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d`
 - `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there
