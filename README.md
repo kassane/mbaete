@@ -29,6 +29,11 @@ See the repo, do the work, report what is true. Very much indeed.
   on the same read.
 - Thinking-marker cleanup, so leaked reasoning tags never reach your
   terminal or your history.
+- A layout you can follow. Turns are ruled and numbered against the
+  window (`turn 2 · ~579/30768 tok`), tool calls print as `▶ name`
+  with `✓ name 0.3s` when they land, and answers sit behind a `│`
+  bar. Color reaches only a terminal that wants it (`NO_COLOR` unset,
+  `TERM` not `dumb`); pipes and files always get plain text.
 - Config precedence: flags beat env, env beats project `mbaete.toml`,
   which beats global `config.toml`, which beats defaults.
 - A response cache. An identical conversation answers from

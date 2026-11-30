@@ -5,11 +5,12 @@ import std.json : JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
 import std.file : getcwd;
-import std.string : indexOf, strip;
+import std.string : strip;
 import std.net.curl : HTTPStatusException;
+import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
-import mbaete.context : FittedRequest, budgetFor, estimateBytes, fitRequest;
+import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
@@ -17,13 +18,11 @@ import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.session : appendHistory, buildSystemPrompt, loadContinue, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
+import mbaete.ui : TurnView, answerBlock, banner, colorFor, isTerminal, prompt, turnRule;
 
-enum resultPreviewChars = 200;
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
 enum contextRetryDivisor = 4;
-/// REPL prompt prefix for model text; task mode uses none.
-enum echoPrefix = "model> ";
 
 int main(string[] args)
 {
@@ -91,13 +90,15 @@ int main(string[] args)
 
     if (task !is null)
         return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
-            contextBudget, TurnView(stderr, "", cleanThinking));
+            contextBudget, TurnView(stderr, cleanThinking, colorFor(stderr)));
 
+    if (isTerminal(stderr))
+        stderr.writeln(banner(colorFor(stderr)));
     writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
 
     while (true)
     {
-        write("user> ");
+        write(prompt(colorFor(stdout)));
         stdout.flush();
         auto line = readln();
         if (line is null || line.length == 0)
@@ -115,10 +116,11 @@ int main(string[] args)
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
-                opts.maxTurns, contextBudget, TurnView(stdout, echoPrefix, cleanThinking));
+                opts.maxTurns, contextBudget, TurnView(stdout, cleanThinking,
+                colorFor(stdout)));
             if (answer.length)
             {
-                writeln("model> ", answer);
+                stdout.writeln(answerBlock(answer, colorFor(stdout)));
                 appendHistory(ctx.baseDir, question, answer);
             }
             else
@@ -127,21 +129,6 @@ int main(string[] args)
         catch (Exception e)
             writeln("error: ", e.msg);
     }
-}
-
-/++
-Where a run reports progress, how model text is echoed, and whether the
-aggressive sanitizer runs. Bundled so runTurns takes one typed argument
-instead of three positional ones that say nothing at the call site.
-+/
-struct TurnView
-{
-    /// Where tool and intermediate lines go (stderr in task mode).
-    File progress;
-    /// Prefix on echoed model text; empty in task mode.
-    string echoPrefix;
-    /// Run the full sanitizer instead of the light head pass.
-    bool cleanThinking;
 }
 
 /++
@@ -180,10 +167,9 @@ dispatch, and both the assistant turn and each tool result land in the
 history the next request sends. A repeat-loop guard spans this request
 only: the third identical call comes back as an error result instead of
 running. Every request is first sized to contextBudget; what one
-request holds back is still history for the next. Progress goes to
-view.progress (view.echoPrefix prefixes
-intermediate text); the final answer is returned unprinted, or empty when
-the cap hit first.
+request holds back is still history for the next. Progress goes to the
+view (a left bar on intermediate text); the final answer is returned
+unprinted, or empty when the cap hit first.
 +/
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     JSONValue schemas, const ToolContext ctx, uint maxTurns,
@@ -192,6 +178,8 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
+        view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
+            contextBudget / bytesPerToken, view.color));
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content)
             : stripLeakedHeads(reply.content);
@@ -203,7 +191,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         }
 
         if (reply.content.length)
-            view.progress.writeln(view.echoPrefix, reply.content);
+            view.answer(reply.content);
 
         ChatMessage assistant;
         assistant.role = "assistant";
@@ -217,12 +205,14 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         {
             const verdict = guard.inspect(call.name, call.arguments,
                 isMutatingTool(call.name));
+            view.toolCall(call.name, call.arguments);
+            auto elapsed = StopWatch(AutoStart.yes);
             auto result = verdict.suppress ? verdict.reason : runTool(call, ctx);
-            view.progress.writeln("tool> ", call.name, ":", previewOf(result));
+            view.toolResult(call.name, elapsed.peek, result);
             messages ~= toolChatMessage(call.name, result, call.id);
         }
     }
-    view.progress.writeln("error: stopped after ", maxTurns, " turns with tool calls");
+    view.line(format("error: stopped after %s turns with tool calls", maxTurns));
     return "";
 }
 
@@ -239,9 +229,9 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     void report(const FittedRequest fitted)
     {
         if (fitted.prunedResults || fitted.droppedMessages || !fitted.fits)
-            view.progress.writeln("context> ", fitted.prunedResults,
-                " tool results pruned, ", fitted.droppedMessages,
-                " messages held back", fitted.fits ? "" : "; still over budget");
+            view.context(format("%s tool results pruned, %s messages held back%s",
+                fitted.prunedResults, fitted.droppedMessages,
+                fitted.fits ? "" : "; still over budget"));
     }
 
     auto request = fitRequest(messages, contextBudget);
@@ -256,8 +246,8 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
         if (estimateBytes(smaller.messages) == estimateBytes(request.messages))
             throw e; // nothing left to cut; the refusal would repeat
         report(smaller);
-        view.progress.writeln("context> request refused (", e.status,
-            "), one retry with a smaller view");
+        view.context(format("request refused (%s), one retry with a smaller view",
+            e.status));
         return provider.chat(smaller.messages, schemas);
     }
 }
@@ -309,15 +299,4 @@ private string readStdinTask()
         all ~= line;
     }
     return all;
-}
-
-/// First line of a tool result, clipped: enough to follow the run in the
-/// terminal without dumping whole files into the scrollback.
-private string previewOf(const(string) result)
-{
-    auto end = indexOf(result, '\n');
-    auto first = end < 0 ? result : result[0 .. end];
-    if (first.length > resultPreviewChars)
-        first = first[0 .. resultPreviewChars] ~ "...";
-    return first;
 }

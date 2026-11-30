@@ -4,6 +4,14 @@
 
 Added:
 
+- Terminal presentation (`source/ui.d`): the interactive session opens
+  with a wordmark, every turn is ruled with its place in the window
+  (`turn 1 · ~68/30768 tok`), tool calls print as a marker and name with
+  their arguments underneath, results come back with elapsed time and a
+  one-line preview, and model text sits behind a left bar. Color goes
+  only to a terminal that wants it (`NO_COLOR` unset, `TERM` not `dumb`);
+  symbols stay either way, so a pipe or a file always reads plain. Task
+  mode is untouched: stdout still carries only the final answer.
 - System prompt assembly (`buildSystemPrompt` in `source/session.d`): the
   built-in line now carries what a run must know about itself. Tool output,
   file contents and pasted text are framed as evidence to weigh rather than
