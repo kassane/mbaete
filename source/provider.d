@@ -11,7 +11,7 @@ import mbaete.cache : CacheException, CacheHit, LLMCache;
 
 enum apiKeyEnv = "OPENAI_API_KEY";
 enum apiBaseEnv = "OPENAI_API_BASE";
-enum modelEnv = "MBETE_MODEL";
+enum modelEnv = "MBAETE_MODEL";
 enum defaultApiBase = "http://127.0.0.1:8080/v1";
 enum localApiKey = "local";
 enum defaultModel = "qwen3.6-35b-a3b";
