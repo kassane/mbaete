@@ -27,7 +27,7 @@ Working:
   tokenizer special tokens anywhere in the answer.
 - Provider client (`source/provider.d`): OpenAI-compatible chat
   completions over `std.net.curl`, tool-call parsing included; defaults
-  to a local gateway (`OPENAI_API_BASE`, `OPENAI_API_KEY`, `MBETE_MODEL`).
+  to a local gateway (`OPENAI_API_BASE`, `OPENAI_API_KEY`, `MBAETE_MODEL`).
   `--temperature N` and `temperature` in config override the default 0.7;
   the flag wins over config.
 - Six file tools (`source/edit.d`, `source/tools.d`): `read_file`,
@@ -51,6 +51,16 @@ Working:
   the reply, so an identical conversation replays instantly. It is on by
   default; `--no-cache` or `cache = false` turns it off, and a cache that
   will not open only disables itself instead of stopping the run.
+- Bounded context (`source/context.d`): before each request the
+  history is estimated against the model window (`context_window` in
+  config, default 32768 tokens). Over budget costs tool results from
+  earlier turns first (shrunk to 40 tokens plus a notice, the current
+  turn keeps its result whole), then whole turns between the first
+  request and this one, oldest first. The first turn and the current
+  turn are never held back, and nothing is deleted from the session:
+  a held-back message comes back when there is room. Counts are bytes
+  with a 20% margin, so the budget is advisory; a request that still
+  does not fit says so on the progress line.
 - CLI (`source/cli.d`): `--help`, `--model`, `--base-url`, `--api-key`,
   `--temperature`, `--max-turns`, `--sanitize-thinking`, `--max-output-kb`,
   `--max-output-lines`, `--files {none,some,all}`, `--add-dir`,

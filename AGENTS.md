@@ -40,6 +40,10 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
 - `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume done; prompt assembly/instructions/lifecycle pending) and `source/cache.d` (wired: consulted before each request, on by default,
   `--no-cache` bypasses)
+- sprachspiel `context_overflow.rs` -> `source/context.d` (byte budget per
+  request: `context_window` config x bytesPerToken, prune old tool results
+  200->40 tokens, hold back middle turns oldest-first, non-destructive view;
+  prompt-too-long retry and Layer-1/2 summarization NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d`
 - `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there
@@ -48,7 +52,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 
 ## Conventions
 - No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.
-- No magic strings or numbers: named constants for env vars (`MBETE_ENCRYPT_KEY` when secrets land), tool names, cache paths.
+- No magic strings or numbers: named constants for env vars (`MBAETE_ENCRYPT_KEY` when secrets land), tool names, cache paths.
 - Doc comments: terse `///`; multiline blocks use `/++ ... ++/` (DDoc).
 - Structs by value for data; classes only where polymorphism/identity needs reference semantics (GC default, or malloc/free when nogc).
 - Tests: inline `unittest` blocks with `@("name")`; run via `dub test`.

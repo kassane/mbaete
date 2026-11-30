@@ -6,6 +6,7 @@ import std.process : environment;
 import std.exception : enforce, assertThrown;
 import std.format : format;
 import toml;
+import mbaete.context : defaultContextWindow;
 
 enum xdgConfigEnv = "XDG_CONFIG_HOME";
 enum homeEnv = "HOME";
@@ -54,6 +55,8 @@ struct Config
     bool cache = true;
     string cacheDir;
     string configDir;
+    /// Model window in tokens; the request budget derives from it.
+    uint contextWindow = defaultContextWindow;
     /// Full thinking-marker sanitizer on for every run.
     bool sanitizeThinking;
     /// Sampling temperature; NaN leaves the provider default in place.
@@ -95,6 +98,9 @@ Config loadConfig(scope const(string) baseDir)
             case "temperature":
                 cfg.temperature = numValue(key, value);
                 break;
+            case "context_window":
+                cfg.contextWindow = uintValue(key, value);
+                break;
             default:
                 break;
             }
@@ -128,6 +134,14 @@ private double numValue(scope const(string) key, ref const TOMLValue value)
         return value.floating;
     enforce(value.type == TOML_TYPE.INTEGER, format("%s: expected a number", key));
     return value.integer;
+}
+
+private uint uintValue(scope const(string) key, ref const TOMLValue value)
+{
+    enforce(value.type == TOML_TYPE.INTEGER, format("%s: expected a whole number", key));
+    enforce(value.integer > 0 && value.integer <= uint.max,
+        format("%s: out of range", key));
+    return cast(uint) value.integer;
 }
 
 version (unittest)
@@ -200,6 +214,24 @@ version (unittest)
         const bare = loadConfig(tmp);
         assert(!bare.sanitizeThinking);
         assert(isNaN(bare.temperature));
+    }
+
+    @("context_window reads from config, defaults otherwise")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName), "context_window = 1000\n");
+        assert(loadConfig(buildPath(tmp, "proj")).contextWindow == 1000);
+        const bare = loadConfig(tmp);
+        assert(bare.contextWindow == defaultContextWindow);
     }
 
     @("findProjectRoot walks to ancestor with .git")

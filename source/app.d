@@ -8,6 +8,7 @@ import std.file : getcwd;
 import std.string : indexOf, strip;
 import openai;
 import mbaete.cache : openCache;
+import mbaete.context : budgetFor, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
@@ -54,6 +55,7 @@ int main(string[] args)
     // Either source turns the aggressive sanitizer on; the light head pass
     // always runs inside runTurns.
     const cleanThinking = pickSanitize(opts.sanitizeThinking, cfg.sanitizeThinking);
+    const contextBudget = budgetFor(cfg.contextWindow);
     auto schemas = toolSchemas(opts.maxOutputLines);
     auto ctx = ToolContext(findProjectRoot(getcwd()), opts.filesMode);
     ctx.maxOutputBytes = cast(size_t) opts.maxOutputKb * 1024;
@@ -88,7 +90,7 @@ int main(string[] args)
 
     if (task !is null)
         return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
-            TurnView(stderr, "", cleanThinking));
+            contextBudget, TurnView(stderr, "", cleanThinking));
 
     writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
 
@@ -112,7 +114,7 @@ int main(string[] args)
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
-                opts.maxTurns, TurnView(stdout, echoPrefix, cleanThinking));
+                opts.maxTurns, contextBudget, TurnView(stdout, echoPrefix, cleanThinking));
             if (answer.length)
             {
                 writeln("model> ", answer);
@@ -148,12 +150,12 @@ cleanly into other commands. Exits 1 when no answer came back.
 +/
 private int runTask(const(string) task, ref Provider provider,
     ref ChatMessage[] messages, JSONValue schemas, const ToolContext ctx,
-    uint maxTurns, TurnView view)
+    uint maxTurns, size_t contextBudget, TurnView view)
 {
     messages ~= userChatMessage(task);
     string answer;
     try
-        answer = runTurns(provider, messages, schemas, ctx, maxTurns, view);
+        answer = runTurns(provider, messages, schemas, ctx, maxTurns, contextBudget, view);
     catch (Exception e)
     {
         stderr.writeln("error: ", e.msg);
@@ -176,17 +178,25 @@ printed answer carries leaked markers. Every requested tool runs through
 dispatch, and both the assistant turn and each tool result land in the
 history the next request sends. A repeat-loop guard spans this request
 only: the third identical call comes back as an error result instead of
-running. Progress goes to view.progress (view.echoPrefix prefixes
+running. Every request is first sized to contextBudget; what one
+request holds back is still history for the next. Progress goes to
+view.progress (view.echoPrefix prefixes
 intermediate text); the final answer is returned unprinted, or empty when
 the cap hit first.
 +/
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
-    JSONValue schemas, const ToolContext ctx, uint maxTurns, TurnView view)
+    JSONValue schemas, const ToolContext ctx, uint maxTurns,
+    size_t contextBudget, TurnView view)
 {
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
-        auto reply = provider.chat(messages, schemas);
+        auto request = fitRequest(messages, contextBudget);
+        if (request.prunedResults || request.droppedMessages || !request.fits)
+            view.progress.writeln("context> ", request.prunedResults,
+                " tool results pruned, ", request.droppedMessages,
+                " messages held back", request.fits ? "" : "; still over budget");
+        auto reply = provider.chat(request.messages, schemas);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content)
             : stripLeakedHeads(reply.content);
 
