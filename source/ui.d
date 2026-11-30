@@ -1,7 +1,7 @@
 module mbaete.ui;
 
 import core.time : Duration;
-import std.array : join;
+import std.array : join, replicate;
 import std.format : format;
 import std.process : environment;
 import std.stdio : File;
@@ -20,9 +20,9 @@ unless the stream is a terminal, NO_COLOR is unset and TERM is not
 dumb (no-color.org). Symbols stay in the output either way, so a
 captured log of a colored session still reads.
 
-Layout follows the reference's fmt module: the wordmark, the turn
-rule, tool call and result lines, and a left bar on model text.
-Spinners and markdown rendering wait for a live display and a
+The layout is our own: a ramped wordmark, a context gauge opening
+each turn, a call marked and its result dimmed, and a bar on model
+text. Spinners and markdown rendering wait for a live display and a
 renderer.
 +/
 
@@ -33,13 +33,23 @@ enum termEnv = "TERM";
 /// Terminal type that means no styling at all.
 enum dumbTerm = "dumb";
 /// Prompt marker before user input.
-enum promptMark = "❯";
+enum promptMark = ">>>";
 /// Marker for a tool call the model asked for.
 enum toolCallMark = "▶";
 /// Marker for a tool result that came back.
 enum toolOkMark = "✓";
 /// Bar in front of every line of model text.
 enum answerBar = "│";
+/// Cells across the context gauge.
+enum gaugeCells = 24;
+/// Filled cell of the context gauge.
+enum gaugeOn = "█";
+/// Empty cell of the context gauge.
+enum gaugeOff = "░";
+/// Percent of the window at which the gauge turns yellow.
+enum gaugeWarmPercent = 50;
+/// Percent of the window at which the gauge turns red.
+enum gaugeHotPercent = 75;
 /// Prefix on a context-sizing line.
 enum contextPrefix = "context> ";
 /// Indent under a call or result line.
@@ -56,8 +66,9 @@ enum millisPerSecond = 1000;
 private enum ansiReset = "\033[0m";
 private enum ansiBold = "\033[1m";
 private enum ansiDim = "\033[2m";
-private enum ansiBlue = "\033[34m";
 private enum ansiGreen = "\033[32m";
+private enum ansiYellow = "\033[33m";
+private enum ansiRed = "\033[31m";
 private enum ansiMagenta = "\033[35m";
 private enum ansiCyan = "\033[36m";
 
@@ -72,11 +83,11 @@ private enum rampTo = Rgb(0xe8, 0x79, 0xf9); // magenta
 
 /// The wordmark, block letters, one row per line.
 private static immutable string[] logo = [
-    "█   █ ████   ███  █████ █████ █████",
-    "██ ██ █   █ █   █ █       █   █",
-    "█ █ █ █   █ █   █ ████    █   ████",
-    "█   █ ████  █████ █       █   █",
-    "█   █ █   █ █   █ █       █   █",
+    "█   █ ████    █   █████ █████ █████",
+    "██ ██ █   █  █ █  █       █   █    ",
+    "█ █ █ █   █ █   █ █████   █   █████",
+    "█   █ ████  █████ █       █   █    ",
+    "█   █ █   █ █   █ █       █   █    ",
     "█   █ ████  █   █ █████   █   █████"
 ];
 
@@ -99,11 +110,13 @@ bool colorFor(File stream)
     return isTerminal(stream);
 }
 
-/// The wordmark, ramped across its width when color is on.
+/// The wordmark, ramped across its width, with the rule that frames
+/// it. The rule is dim: the art carries the color, the frame holds it.
 string banner(const bool color)
 {
+    const rule = paint(ansiDim, "\u2500".replicate(logoWidth), color);
     if (!color)
-        return logo.join("\n");
+        return logo.join("\n") ~ "\n" ~ rule;
     string[] rows;
     foreach (const row; logo)
     {
@@ -120,19 +133,35 @@ string banner(const bool color)
         }
         rows ~= line;
     }
+    rows ~= rule;
     return rows.join("\n");
+}
+
+/// The line under the wordmark: what is running, how much room it has,
+/// and how to leave.
+string header(const(string) model, const size_t windowTokens, const bool color)
+{
+    return paint(ansiDim, format("mbaete \u00b7 %s \u00b7 %s tok window \u00b7 Ctrl-D to quit",
+        model, windowTokens), color);
 }
 
 /// The prompt shown before reading input.
 string prompt(const bool color)
 {
-    return paint(ansiGreen ~ ansiBold, promptMark, color) ~ " ";
+    return paint(ansiBold ~ ansiCyan, promptMark, color) ~ " ";
+}
+
+/// The submitted prompt, left in scrollback when the terminal driver
+/// cannot echo it back: the marker the user saw, then the line itself.
+string promptEcho(const(string) text, const bool color)
+{
+    return prompt(color) ~ paint(ansiBold ~ ansiCyan, text, color);
 }
 
 /// Model text behind a left bar, one bar per line.
 string answerBlock(const(string) text, const bool color)
 {
-    const bar = "  " ~ paint(ansiBlue, answerBar, color);
+    const bar = "  " ~ paint(ansiDim ~ ansiCyan, answerBar, color);
     string[] rows;
     foreach (const line; text.splitLines)
         rows ~= line.length ? bar ~ " " ~ line : bar;
@@ -154,23 +183,36 @@ string resultBlock(const(string) name, const Duration elapsed,
     const(string) result, const bool color)
 {
     const seconds = elapsed.total!"msecs" / cast(double) millisPerSecond;
-    string line = "  " ~ paint(ansiGreen, toolOkMark ~ " " ~ name, color)
-        ~ " " ~ paint(ansiDim, format("%.1fs", seconds), color);
+    string text = "  " ~ toolOkMark ~ " " ~ name ~ format(" %.1fs", seconds);
     const preview = firstLine(result);
     if (preview.length)
-        line ~= "\n" ~ subIndent ~ paint(ansiDim,
-            clip(preview, resultPreviewChars), color);
-    return line;
+        text ~= "\n" ~ subIndent ~ clip(preview, resultPreviewChars);
+    return paint(ansiDim, text, color);
 }
 
-/// The turn separator: which turn, and where the conversation stands
-/// against the prompt allowance, counted the way the budget counts it
-/// before any of it is pruned.
+/// The turn line: which turn, how much of the window the conversation
+/// already claims, and a gauge for it. The gauge is the house style,
+/// block cells like the wordmark, green while there is room and yellow
+/// then red as the window fills. It counts the conversation before any
+/// of it is pruned, which is the number that gets a run into trouble.
 string turnRule(const size_t turn, const size_t usedTokens,
     const size_t allowedTokens, const bool color)
 {
-    return paint(ansiCyan, format("── turn %s · ~%s/%s tok ──",
-        turn, usedTokens, allowedTokens), color);
+    const percent = allowedTokens ? usedTokens * 100 / allowedTokens : 0;
+    const filled = allowedTokens ? usedTokens * gaugeCells / allowedTokens : 0;
+    const on = filled < gaugeCells ? filled : gaugeCells;
+    const pressure = percent >= gaugeHotPercent ? ansiRed
+        : percent >= gaugeWarmPercent ? ansiYellow : ansiGreen;
+    return format("turn %s ", turn)
+        ~ paint(pressure, gaugeOn.replicate(on), color)
+        ~ paint(ansiDim, gaugeOff.replicate(gaugeCells - on), color)
+        ~ paint(ansiDim, format(" %s/%s tok", usedTokens, allowedTokens), color);
+}
+
+/// A failure, said once and said loudly.
+string errorBlock(const(string) text, const bool color)
+{
+    return paint(ansiBold ~ ansiRed, text, color);
 }
 
 /++
@@ -215,7 +257,13 @@ struct TurnView
     /// What the context sizing did this turn.
     void context(const(string) detail)
     {
-        progress.writeln(contextPrefix ~ detail);
+        progress.writeln(paint(ansiDim, contextPrefix ~ detail, color));
+    }
+
+    /// A failure: said on the run's own stream, and said loudly.
+    void error(const(string) text)
+    {
+        progress.writeln(errorBlock(text, color));
     }
 }
 
@@ -235,7 +283,7 @@ private string clip(const(string) text, const size_t limit)
 /// Dim, bold or plain: styling only ever wraps whole runs.
 private string paint(const(string) code, const(string) text, const bool color)
 {
-    return color ? code ~ text ~ ansiReset : text;
+    return color && text.length ? code ~ text ~ ansiReset : text;
 }
 
 /// Ramp position for one column of the wordmark.
@@ -250,8 +298,7 @@ private Rgb ramp(const size_t col)
 
 version (unittest)
 {
-    import std.algorithm : canFind;
-    import std.array : replicate;
+    import std.algorithm : canFind, count;
     import core.time : msecs;
 
     @("wordmark renders plain or fully ramped, never half-styled")
@@ -260,7 +307,8 @@ version (unittest)
         const plain = banner(false);
         assert(plain.canFind("█"));
         assert(!plain.canFind("\033"));
-        assert(plain.splitLines.length == 6);
+        assert(plain.splitLines.length == 7);
+        assert(plain.splitLines[6] == "\u2500".replicate(logoWidth));
         const ramped = banner(true);
         assert(ramped.canFind("\033[38;2;"));
         assert(ramped.canFind("\033[0m"));
@@ -278,7 +326,7 @@ version (unittest)
     unittest
     {
         assert(answerBlock("a\nb", false) == "  │ a\n  │ b");
-        assert(answerBlock("a", true).canFind("\033[34m"));
+        assert(answerBlock("a", true).canFind("\033[36m"));
         assert(answerBlock("a\n\nb", false).splitLines.length == 3);
     }
 
@@ -297,12 +345,45 @@ version (unittest)
         assert(huge.length < 500);
     }
 
-    @("the turn rule names the turn and the allowance")
+    @("a call stays visible while its result reads dimmed")
+    unittest
+    {
+        const shown = callBlock("read_file", "", true);
+        assert(shown.canFind("\033[35m") && !shown.canFind("\033[2m"));
+        const aside = resultBlock("read_file", 300.msecs, "ok", true);
+        assert(aside.canFind("\033[2m"));
+    }
+
+    @("the prompt is plain ASCII and the echo repeats the line")
+    unittest
+    {
+        assert(prompt(false) == ">>> ");
+        assert(prompt(true).canFind("\033[36m"));
+        assert(promptEcho("hello", false) == ">>> hello");
+        assert(promptEcho("hello", true).canFind("\033[1m"));
+    }
+
+    @("failures are red and bold")
+    unittest
+    {
+        assert(errorBlock("error: boom", false) == "error: boom");
+        const loud = errorBlock("error: boom", true);
+        assert(loud.canFind("\033[31m") && loud.canFind("\033[1m"));
+    }
+
+    @("the turn line names the turn and gauges the window")
     unittest
     {
         const rule = turnRule(3, 1_234, 30_768, false);
         assert(rule.canFind("turn 3") && rule.canFind("1234/30768"));
-        assert(!rule.canFind("\033") && turnRule(1, 1, 1, true).canFind("\033[36m"));
+        assert(rule.canFind("░") && !rule.canFind("\033"));
+        assert(turnRule(3, 15_384, 30_768, false).canFind("█")); // half full
+
+        // green under half, yellow under three quarters, red past it
+        assert(turnRule(1, 5_000, 30_768, true).canFind("\033[32m"));
+        assert(turnRule(1, 18_000, 30_768, true).canFind("\033[33m"));
+        assert(turnRule(1, 25_000, 30_768, true).canFind("\033[31m"));
+        assert(turnRule(1, 40_000, 30_768, false).count("█") == gaugeCells);
     }
 
     @("progress lines carry the context prefix")
@@ -311,7 +392,9 @@ version (unittest)
         auto tmp = File.tmpfile();
         auto view = TurnView(tmp, false, false);
         view.context("1 tool results pruned");
+        view.error("error: stopped after 3 turns with tool calls");
         tmp.rewind();
         assert(tmp.readln().strip == "context> 1 tool results pruned");
+        assert(tmp.readln().strip == "error: stopped after 3 turns with tool calls");
     }
 }

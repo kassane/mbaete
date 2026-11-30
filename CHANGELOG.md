@@ -4,14 +4,27 @@
 
 Added:
 
-- Terminal presentation (`source/ui.d`): the interactive session opens
-  with a wordmark, every turn is ruled with its place in the window
-  (`turn 1 · ~68/30768 tok`), tool calls print as a marker and name with
-  their arguments underneath, results come back with elapsed time and a
-  one-line preview, and model text sits behind a left bar. Color goes
-  only to a terminal that wants it (`NO_COLOR` unset, `TERM` not `dumb`);
-  symbols stay either way, so a pipe or a file always reads plain. Task
-  mode is untouched: stdout still carries only the final answer.
+- Terminal presentation (`source/ui.d`): a session opens with the
+  ramped wordmark over a rule, then a line saying what is running, how
+  much room it has and how to leave. Every turn opens with a context
+  gauge (`turn 2 ████████░░░░░░░░░░░░ 579/30768 tok`) that runs green,
+  then yellow, then red as the window fills. Tool calls print as a marker
+  and name with their arguments underneath, their results come back
+  dimmed with elapsed time and a one-line preview, model text sits
+  behind a left bar, and the prompt is `>>> ` in bold cyan. Color goes
+  only to a terminal that wants it (`NO_COLOR` unset, `TERM` not
+  `dumb`); symbols stay either way, so a pipe or a file always reads
+  plain. Task mode is untouched: stdout still carries only the final
+  answer.
+
+Fixed:
+
+- The interactive session ends on Ctrl-D, not on a stray Enter. An
+  empty line asks again, EOF leaves the shell on a fresh line instead
+  of right after the prompt, what you type is echoed back when the
+  terminal driver cannot echo it (`--repl` reading piped input), and the
+  prompt follows stdout when stdout is a terminal and stderr when it is
+  not, so it is always on the screen being watched.
 - System prompt assembly (`buildSystemPrompt` in `source/session.d`): the
   built-in line now carries what a run must know about itself. Tool output,
   file contents and pasted text are framed as evidence to weigh rather than

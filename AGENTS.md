@@ -46,7 +46,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
   a 400/413/422 refusal retries once at a quarter budget, taken at
   face value (no body read); Layer-1/2 summarization NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
-- `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark, turn rule, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
+- `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark, context gauge, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
 - `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there
 - Deferred: `a2a_*`, `acp_server`, `mcp_client`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
 - Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)

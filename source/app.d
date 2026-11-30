@@ -18,7 +18,8 @@ import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.session : appendHistory, buildSystemPrompt, loadContinue, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
-import mbaete.ui : TurnView, answerBlock, banner, colorFor, isTerminal, prompt, turnRule;
+import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock, header,
+    isTerminal, prompt, promptEcho, turnRule;
 
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
@@ -92,17 +93,34 @@ int main(string[] args)
         return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
             contextBudget, TurnView(stderr, cleanThinking, colorFor(stderr)));
 
-    if (isTerminal(stderr))
-        stderr.writeln(banner(colorFor(stderr)));
-    writeln("mbaete [", provider.model, "] (Ctrl-D to quit)");
+    // Chrome (wordmark, header, prompt) goes where a person can see it:
+    // stdout when that is a terminal, otherwise stderr. The session
+    // transcript is stdout either way.
+    File chrome = isTerminal(stdout) ? stdout : stderr;
+    if (isTerminal(chrome))
+    {
+        chrome.writeln(banner(colorFor(chrome)));
+        chrome.writeln(header(provider.model, contextBudget / bytesPerToken,
+            colorFor(chrome)));
+    }
 
+    // The terminal driver echoes typed input, so the submitted line is
+    // printed back only when that echo will not land on stdout. EOF is
+    // the only exit; an empty line just asks again.
+    const interactive = stdinIsTty();
+    const echoedOnStdout = interactive && isTerminal(stdout);
     while (true)
     {
-        write(prompt(colorFor(stdout)));
-        stdout.flush();
-        auto line = readln();
-        if (line is null || line.length == 0)
+        if (interactive)
         {
+            chrome.write(prompt(colorFor(chrome)));
+            chrome.flush();
+        }
+        auto line = readln();
+        if (line is null)
+        {
+            if (interactive)
+                chrome.writeln(); // the shell starts on its own line
             // Exit carries the session state into the next start.
             if (messages.length > 1)
                 writeContinue(ctx.baseDir, messages);
@@ -111,6 +129,8 @@ int main(string[] args)
         auto question = line.strip;
         if (!question.length)
             continue;
+        if (!echoedOnStdout)
+            stdout.writeln(promptEcho(question, colorFor(stdout)));
 
         messages ~= userChatMessage(question);
         try
@@ -127,7 +147,7 @@ int main(string[] args)
                 writeContinue(ctx.baseDir, messages); // turn cap: no answer
         }
         catch (Exception e)
-            writeln("error: ", e.msg);
+            stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
     }
 }
 
@@ -146,7 +166,7 @@ private int runTask(const(string) task, ref Provider provider,
         answer = runTurns(provider, messages, schemas, ctx, maxTurns, contextBudget, view);
     catch (Exception e)
     {
-        stderr.writeln("error: ", e.msg);
+        view.error("error: " ~ e.msg);
         return 1;
     }
     if (!answer.length)
@@ -212,7 +232,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             messages ~= toolChatMessage(call.name, result, call.id);
         }
     }
-    view.line(format("error: stopped after %s turns with tool calls", maxTurns));
+    view.error(format("error: stopped after %s turns with tool calls", maxTurns));
     return "";
 }
 

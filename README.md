@@ -29,11 +29,14 @@ See the repo, do the work, report what is true. Very much indeed.
   on the same read.
 - Thinking-marker cleanup, so leaked reasoning tags never reach your
   terminal or your history.
-- A layout you can follow. Turns are ruled and numbered against the
-  window (`turn 2 · ~579/30768 tok`), tool calls print as `▶ name`
-  with `✓ name 0.3s` when they land, and answers sit behind a `│`
-  bar. Color reaches only a terminal that wants it (`NO_COLOR` unset,
-  `TERM` not `dumb`); pipes and files always get plain text.
+- A layout you can follow. A session opens with the wordmark and a
+  line saying what is running and how much room it has; every turn
+  opens with a context gauge (`turn 2 ████████░░░░░░░░░░░░ 579/30768
+  tok`) that turns yellow and then red as the window fills; tool calls
+  print as `▶ name` with `✓ name 0.3s` when they land, and answers sit
+  behind a `│` bar. Color reaches only a terminal that wants it
+  (`NO_COLOR` unset, `TERM` not `dumb`); pipes and files always get
+  plain text.
 - Config precedence: flags beat env, env beats project `mbaete.toml`,
   which beats global `config.toml`, which beats defaults.
 - A response cache. An identical conversation answers from
