@@ -84,6 +84,23 @@ private bool headHas(const(string) text, const(string) probe)
     return indexOf(window.toLower, probe) >= 0;
 }
 
+/++
+Drop control characters that would rewrite a terminal: C0 except newline
+and tab, plus DEL. Server- and provider-shaped text passes through here
+before an error line is printed; multibyte text is untouched.
++/
+string stripControls(const(string) text)
+{
+    string clean;
+    foreach (char c; text)
+    {
+        const control = (c < 0x20 && c != '\n' && c != '\t') || c == 0x7F;
+        if (!control)
+            clean ~= c;
+    }
+    return clean;
+}
+
 version (unittest)
 {
     @("full sanitizer drops markers, keeps prose")
@@ -117,6 +134,15 @@ version (unittest)
     {
         assert(sanitizeThinking("keep <|eot_id|> and tags") == "keep  and tags");
         assert(stripLeakedHeads("keep <|eot_id|> and tags") == "keep <|eot_id|> and tags");
+    }
+
+    @("stripControls drops terminal escapes but keeps text")
+    unittest
+    {
+        assert(stripControls("plain\nline\tok") == "plain\nline\tok");
+        assert(stripControls("\x1b]0;title\x07red\x1b[0m") == "]0;titlered[0m");
+        assert(stripControls("h\xC3\xA9llo") == "h\xC3\xA9llo");
+        assert(stripControls("") == "");
     }
 
     @("light pass strips only a leaked head")

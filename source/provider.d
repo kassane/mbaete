@@ -2,7 +2,7 @@ module mbaete.provider;
 
 import std.math : isNaN;
 import std.net.curl : HTTPStatusException, post, HTTP;
-import core.time : dur, minutes, Duration;
+import core.time : dur, minutes, Duration, MonoTime;
 import core.thread : Thread;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
@@ -178,9 +178,18 @@ Duration retryDelay(int attempt)
 }
 
 /// Send once, retrying transient statuses. Ctrl-C (requestAbandoned)
-/// cuts the wait short: an interrupted turn must not re-send.
-private char[] postWithRetry(scope char[]delegate() send)
+/// cuts the wait short: an interrupted turn must not re-send. `pause`
+/// is injectable so the wait window is testable.
+private char[] postWithRetry(scope char[]delegate() send,
+    void delegate(Duration) pause = null)
 {
+    if (pause is null)
+        pause = (Duration total) {
+            // Sliced so a Ctrl-C during the wait wakes within a beat.
+            const until = MonoTime.currTime + total;
+            while (!requestAbandoned && MonoTime.currTime < until)
+                Thread.sleep(dur!"msecs"(50));
+        };
     for (int attempt = 0;; ++attempt)
     {
         HTTPStatusException failure;
@@ -191,7 +200,9 @@ private char[] postWithRetry(scope char[]delegate() send)
         if (requestAbandoned || attempt >= maxTransientRetries
             || !isTransientStatus(failure.status))
             throw failure;
-        Thread.sleep(retryDelay(attempt));
+        pause(retryDelay(attempt));
+        if (requestAbandoned) // Ctrl-C landed during the wait
+            throw failure;
     }
 }
 
@@ -455,6 +466,20 @@ version (unittest)
             }));
         assert(e !is null && e.status == 400);
         assert(calls == 1);
+    }
+
+    @("ctrl-c during the backoff wait prevents the re-send")
+    unittest
+    {
+        int calls;
+        auto e = collectException!HTTPStatusException(postWithRetry(() {
+                ++calls;
+                throw new HTTPStatusException(503, "unavailable");
+                return cast(char[]) null;
+            }, (Duration d) { requestAbandoned = true; }));
+        assert(e !is null && e.status == 503);
+        assert(calls == 1, "the wait saw Ctrl-C, so no second send");
+        requestAbandoned = false;
     }
 
     @("an abandoned request is never re-sent")

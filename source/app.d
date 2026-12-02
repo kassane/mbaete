@@ -15,7 +15,7 @@ import mbaete.cache : openCache;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
     taskFromInput, versionString;
-import mbaete.config : findProjectRoot, loadConfig;
+import mbaete.config : Config, findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient;
 import mbaete.provider;
@@ -74,7 +74,15 @@ int main(string[] args)
     if (task !is null && !task.length)
         return 0;
 
-    auto cfg = loadConfig(getcwd(), opts.mcpProject);
+    Config cfg;
+    try
+        cfg = loadConfig(getcwd(), opts.mcpProject);
+    catch (Exception e)
+    {
+        // Config text is file-controlled: one clean line, controls stripped.
+        stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+        return 1;
+    }
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
     auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl
             : cfg.baseUrl,
@@ -120,7 +128,7 @@ int main(string[] args)
         try
             provider.cache = openCache(ctx.baseDir, cfg.cacheDir);
         catch (Exception e)
-            stderr.writeln("cache disabled: ", e.msg);
+            stderr.writeln(errorBlock("cache disabled: " ~ e.msg, colorFor(stderr)));
     }
     scope (exit)
         if (provider.cache !is null)

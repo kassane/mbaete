@@ -7,6 +7,7 @@ import std.process : environment;
 import std.stdio : File;
 import std.string : indexOf, splitLines, strip;
 
+import mbaete.sanitize : stripControls;
 import mbaete.tokens : truncateToTokens;
 
 version (Posix) import core.sys.posix.unistd : isatty;
@@ -259,10 +260,10 @@ string interruptedLine(const bool color)
     return paint(ansiDim, interruptedText, color);
 }
 
-/// A failure, said once and said loudly.
+/// A failure, said once and said loudly; terminal controls never pass.
 string errorBlock(const(string) text, const bool color)
 {
-    return paint(ansiBold ~ ansiRed, text, color);
+    return paint(ansiBold ~ ansiRed, stripControls(text), color);
 }
 
 /++

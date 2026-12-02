@@ -14,7 +14,7 @@ import std.format : format;
 import std.json : JSONException, JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment, pipeProcess, Pid, Redirect;
 import std.stdio : File, stderr;
-import std.string : indexOf, splitLines, strip, toLower;
+import std.string : indexOf, replace, splitLines, strip, toLower;
 import core.stdc.errno : ECHILD, EINTR, errno;
 import core.sys.posix.poll : POLLIN, poll, pollfd;
 import core.sys.posix.signal : kill, SIGKILL, SIGTERM;
@@ -23,6 +23,7 @@ import core.sys.posix.unistd : posixClose = close, read, write;
 import core.time : dur, Duration, MonoTime;
 import core.thread : Thread;
 import toml : TOML_TYPE, TOMLValue;
+import mbaete.sanitize : stripControls;
 
 /// Newest protocol revision this client speaks through the initialize handshake.
 enum mcpProtocolVersion = "2025-11-25";
@@ -824,7 +825,8 @@ class McpClient
             {
                 if (conn !is null)
                     conn.close();
-                stderr.writeln(format("mcp %s failed: %s", cfg.name, e.msg));
+                stderr.writeln(format("mcp %s failed: %s", cfg.name,
+                    stripControls(e.msg).replace("\n", " ")));
             }
         }
     }
@@ -936,7 +938,6 @@ class McpClient
             "clientInfo": JSONValue([
                 "name": JSONValue(clientName),
                 "version": JSONValue(clientVersion),
-            
         ]),];
         const resp = conn.request("initialize", params, handshakeTimeoutMs);
         if (resp.type != JSONType.object || !("protocolVersion" in resp)

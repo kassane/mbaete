@@ -16,9 +16,9 @@ Added:
   repository cannot execute commands by default; `--no-mcp` or
   `no_mcp = true` skips all servers.
 - Transient provider failures retry with backoff (`postWithRetry` in
-  `source/provider.d`): 408, 409, 429, 5xx and dropped connections are
-  retried with exponential delay and jitter unless an interrupt
-  abandoned the request.
+  `source/provider.d`): 408, 409, 429 and 5xx are retried with
+  exponential delay and jitter unless an interrupt abandoned the
+  request.
 
 ## 0.3.1 (2026-12-01)
 
