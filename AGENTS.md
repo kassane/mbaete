@@ -1,7 +1,7 @@
 # mbaete
 
 D port of the vendored Python coding agent (clone under `vendor/`, never named in
-sources, docs or comments). Core-loop parity first: agent loop, provider client, tools, edit, session/context, config, REPL. Defer a2a/acp servers, MCP client, audit, metaskills, sandbox runtimes, secret encryption.
+sources, docs or comments). Core-loop parity first: agent loop, provider client, tools, edit, session/context, config, REPL. Defer a2a/acp servers, audit, metaskills, sandbox runtimes, secret encryption.
 
 ## Reference (read-only)
 - The reference implementation is a gitignored clone under `vendor/`: never edit it,
@@ -28,7 +28,7 @@ sources, docs or comments). Core-loop parity first: agent loop, provider client,
 - Present with dev headers: sqlite3, openssl, curl, sodium. Pattern mirrors the author's bdwgc-d project (`source/c/gc.c`).
 
 ## Dependencies
-Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (config), `mir-core` + `mir-ion` (declared because source imports `mir.algebraic` and `mir.ser.json` directly), SQLite via the ImportC pragma bridge `source/c/sqlite3.c` (d2sqlite3 evaluated and dropped: unused dep, no line reduction). `sodium` waits for the secrets port. The registry has nothing for prompt-toolkit or BM25 ranking, so hand-roll those; for the deferred MCP client evaluate registry `mcp` and `mcp-d` first. `vibe-d` only when/if the servers get ported. Query the registry with `https://code.dlang.org/api/packages/search?q=<term>`.
+Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (config), `mir-core` + `mir-ion` (declared because source imports `mir.algebraic` and `mir.ser.json` directly), SQLite via the ImportC pragma bridge `source/c/sqlite3.c` (d2sqlite3 evaluated and dropped: unused dep, no line reduction). `sodium` waits for the secrets port. The registry has nothing for prompt-toolkit or BM25 ranking, so hand-roll those; MCP is hand-rolled in `source/mcp.d` (registry `mcp` and `mcp-d` evaluated and dropped). `vibe-d` only when/if the servers get ported. Query the registry with `https://code.dlang.org/api/packages/search?q=<term>`.
 - openai-d caveat (verified): its response deserialization is strict (mir-ion requires `usage.prompt_tokens_details.audio_tokens`), so llama-swap replies fail `chatCompletion`. Keep its `ChatMessage`/`chatCompletionRequest` structs but POST directly with `std.net.curl` (`HTTP()`: a bare `HTTP http;` has a null handle; `post(url, body, http)`; `HTTP.Method.post` nested; `addRequestHeader`) and parse `choices[0].message.content` with `std.json`. Serialize requests with `mir.ser.json.serializeJson` (mir-core 1.7.4 has no `mir.json`). Default model `qwen3.6-35b-a3b` over `OPENAI_API_BASE=http://127.0.0.1:8080/v1`; llama-swap lists `bonsai-2-27b` first but its server fails to start.
 
 ## Port map
@@ -49,7 +49,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
 - `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there; instruction admission stays advisory while the byte fallback is the only encoder
-- Deferred: `a2a_*`, `acp_server`, `mcp_client`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
+- Deferred: `a2a_*`, `acp_server`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
+- `mcp_client` -> `source/mcp.d` (stdio client done: config gate, handshake, namespaced calls; HTTP transport, `.mbaete/mcp.json`, spill-to-file, roots pending)
 - Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)
 
 ## Conventions

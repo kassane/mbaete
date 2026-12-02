@@ -40,6 +40,11 @@ See the repo, do the work, report what is true. Very much indeed.
   plain text.
 - Config precedence: flags beat env, env beats project `mbaete.toml`,
   which beats global `config.toml`, which beats defaults.
+- MCP tools over stdio. `[mcp_servers.<name>]` entries spawn a server
+  and its tools show up as `mcp__<server>__<tool>`; every result comes
+  back under an untrusted-content header. Project servers load only
+  with `--mcp-project` (a cloned repo runs nothing by default), and
+  `--no-mcp` turns the whole lot off.
 - A response cache. An identical conversation answers from
   `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
 - Instruction files. A run picks up `CLAUDE.md` and the `AGENTS.md`
@@ -61,8 +66,8 @@ See the repo, do the work, report what is true. Very much indeed.
 
 ## Not yet
 
-MCP client, a2a/acp servers, audit, secret encryption, command execution
-in a sandbox.
+a2a/acp servers, audit, secret encryption, command execution in a
+sandbox.
 
 ## Build
 
