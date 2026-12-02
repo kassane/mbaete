@@ -39,7 +39,9 @@ See the repo, do the work, report what is true. Very much indeed.
   (`NO_COLOR` unset, `TERM` not `dumb`); pipes and files always get
   plain text.
 - Config precedence: flags beat env, env beats project `mbaete.toml`,
-  which beats global `config.toml`, which beats defaults.
+  which beats global `config.toml`, which beats defaults. The project
+  file never supplies `base_url`, `api_key` or `cache_dir`, and its
+  `[mcp_servers]` needs `--mcp-project`.
 - MCP tools over stdio. `[mcp_servers.<name>]` entries spawn a server
   and its tools show up as `mcp__<server>__<tool>`; every result comes
   back under an untrusted-content header. Project servers load only

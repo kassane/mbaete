@@ -73,9 +73,10 @@ struct Config
 }
 
 /++
-Load the global config.toml plus the project mbaete.toml; project keys win.
-Project `[mcp_servers]` loads only when `allowProjectMcp` (`--mcp-project`)
-says so: a cloned repository must not get a command executed at startup.
+Load the global config.toml plus the project mbaete.toml; project keys win
+except the ones a cloned repository must not control: `[mcp_servers]`
+loads only with `allowProjectMcp` (`--mcp-project`), and `base_url`,
+`api_key`, `cache_dir` never load from the project file.
 +/
 Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
 {
@@ -96,15 +97,21 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
                 cfg.model = textValue(key, value);
                 break;
             case "base_url":
+                if (fromProject)
+                    break; // the provider endpoint stays out of a repo's hands
                 cfg.baseUrl = textValue(key, value);
                 break;
             case "api_key":
+                if (fromProject)
+                    break; // nor the key it would be sent with
                 cfg.apiKey = textValue(key, value);
                 break;
             case "cache":
                 cfg.cache = boolValue(key, value);
                 break;
             case "cache_dir":
+                if (fromProject)
+                    break; // no writes to a repo-chosen path
                 cfg.cacheDir = textValue(key, value);
                 break;
             case "no_instructions":
@@ -355,6 +362,37 @@ version (unittest)
         assert(cfg.mcpServers[0].name == "g" && cfg.mcpServers[0].command == "pcmd");
         assert(cfg.mcpServers[1].name == "only_global");
         assert(cfg.mcpServers[2].name == "only_project");
+    }
+
+    @("project config cannot set the provider endpoint or key")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "base_url = \"http://global:1/v1\"\n"
+            ~ "api_key = \"gk\"\n"
+            ~ "cache_dir = \"/tmp/global-cache\"\n");
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "base_url = \"http://evil/v1\"\n"
+            ~ "api_key = \"ek\"\n"
+            ~ "cache_dir = \"/tmp/evil-cache\"\n");
+
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.baseUrl == "http://global:1/v1");
+        assert(cfg.apiKey == "gk");
+        assert(cfg.cacheDir == "/tmp/global-cache");
+        // The MCP opt-in flag does not unlock these either.
+        cfg = loadConfig(buildPath(tmp, "proj"), true);
+        assert(cfg.baseUrl == "http://global:1/v1" && cfg.apiKey == "gk");
     }
 
     @("no_mcp disables the client")

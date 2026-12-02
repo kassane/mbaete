@@ -20,6 +20,13 @@ Added:
   exponential delay and jitter unless an interrupt abandoned the
   request.
 
+Changed:
+
+- Project `mbaete.toml` no longer supplies `base_url`, `api_key` or
+  `cache_dir`: a cloned repository could otherwise redirect the
+  provider request and receive the API key. `[mcp_servers]` still
+  needs `--mcp-project`.
+
 ## 0.3.1 (2026-12-01)
 
 Added:
