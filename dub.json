@@ -41,7 +41,10 @@
 		"-fpreview=fixImmutableConv"
 	],
 	"dependencies": {
-		"mir-core": "~>1.7.4",
+		"mir-core": {
+			"repository": "git+https://github.com/libmir/mir-core",
+			"version": "253b31d9b9a69b17eb40ab689b33c73abb06a740"
+		},
 		"mir-ion": "~>2.3.5",
 		"openai-d": "~>0.9.0",
 		"toml": "~>2.0.1"
