@@ -60,6 +60,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - Tests: inline `unittest` blocks with `@("name")`; run via `dub test`.
 - Verify writes landed: after an edit/write tool result, check `stat -c '%y'` + grep; if the file is unchanged, redo it via a shell python heredoc.
 - GC tuning is runtime: `--DRT-gcopt=minPoolSize:16 profile:1` (see dunjs docs/gc-tuning.md).
+- Version bumps: patch only for small changes; move the minor (0.y) only for big feature releases; CI, tooling and docs land without a bump.
 
 ## License
 mbaete is Apache-2.0; the vendored reference is MIT (compatible). Keep the reference's

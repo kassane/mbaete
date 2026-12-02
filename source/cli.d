@@ -283,4 +283,13 @@ version (unittest)
         assert(parseCli(["mbaete", "--no-instructions"]).noInstructions);
         assert(helpText.canFind("--version"));
     }
+
+    @("versionString matches dub.json")
+    unittest
+    {
+        import std.file : readText;
+        import std.json : parseJSON;
+        const dub = parseJSON(readText("dub.json"));
+        assert(dub["version"].str == versionString);
+    }
 }
