@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1 (2026-12-01)
+
+Added:
+
+- Instruction files (`loadInstructions` in `source/session.d`): a run
+  picks up `CLAUDE.md` from the project root, `AGENTS.md` files from the
+  user config directory, `~/.agents/AGENTS.md`, and every project
+  `AGENTS.md` from the root down to where the run started, general to
+  specific. Project rules arrive in a `<project-instructions>` block;
+  conventions share one `<agent-instructions>` block with a comment
+  naming each owner and path, earlier owners keeping their room first.
+  Files load whole or refuse the run (1 MiB per file, 4 MiB combined);
+  a file that cannot be read is reported on stderr and treated as
+  absent, and comments inside the files are stripped. `--no-instructions`
+  or `no_instructions = true` skips all of it. The reference weighs the
+  rendered block against a token budget derived from the model window,
+  but treats that weighing as advisory whenever the estimate is the byte
+  fallback, which is the only estimator here.
+- Interrupt keys in the interactive session: Ctrl-C stops a running
+  turn, including a request waiting on the model (the socket it is
+  blocked on is shut down, so the turn fails fast), leaving a dim
+  `interrupted` line and writing state to `continue.md`; at an idle
+  prompt it abandons the line being typed and asks again. Esc then
+  Enter abandons the line too. Ctrl-D stays the only quit, and the
+  header now says so.
+- `--version` / `-v` prints `mbaete 0.3.1` and exits.
+
 ## 0.3.0 (2026-11-30)
 
 Added:

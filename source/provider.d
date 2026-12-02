@@ -9,6 +9,27 @@ import mir.ser.json : serializeJson;
 import openai;
 import mbaete.cache : CacheException, CacheHit, LLMCache;
 
+/// The socket a request is blocked on, -1 when none is in flight.
+private int requestSocket = -1;
+
+/// Shut down the receive side only.
+enum shutRead = 0;
+
+extern (C) int shutdown(int fd, int how);
+
+/++
+Close the read side of the socket the current request waits on, so a
+Ctrl-C reaches a model that has not answered yet: curl's wait wakes with
+POLLHUP, perform returns an error, and the caller turns that into an
+interrupted turn. A handler that only sets a flag would leave the
+request stalled, because curl retries its interrupted reads.
++/
+void abortInFlightRequest()
+{
+    if (requestSocket >= 0)
+        shutdown(requestSocket, shutRead);
+}
+
 enum apiKeyEnv = "OPENAI_API_KEY";
 enum apiBaseEnv = "OPENAI_API_BASE";
 enum modelEnv = "MBAETE_MODEL";
@@ -85,7 +106,7 @@ struct Provider
                 auto found = cache.get(request);
                 if (!found.isNull && cacheHitIsUsable(found.get))
                     return parseReply(replyEnvelope(found.get.message,
-                        found.get.finishReason));
+                            found.get.finishReason));
             }
             catch (CacheException)
             {
@@ -98,7 +119,16 @@ struct Provider
         http.operationTimeout = requestTimeout;
         http.addRequestHeader("Authorization", "Bearer " ~ apiKey);
         http.addRequestHeader("Content-Type", "application/json");
-        auto value = parseJSON(post(apiBase ~ completionPath, toJSON(request), http));
+        http.handle.onSocketOption(delegate(s, t) {
+            requestSocket = cast(int) s;
+            return 0;
+        });
+        char[] response;
+        try
+            response = post(apiBase ~ completionPath, toJSON(request), http);
+        finally
+            requestSocket = -1;
+        auto value = parseJSON(response);
         if (cache !is null)
         {
             auto message = messageOf(value);
@@ -299,6 +329,24 @@ version (unittest)
         assert(pickTemperature(double.nan, double.nan) == defaultTemperature);
         assert(pickSanitize(true, false) && pickSanitize(false, true));
         assert(!pickSanitize(false, false));
+    }
+
+    @("aborting a request shuts its socket down")
+    unittest
+    {
+        import std.socket : socketPair;
+        auto pair = socketPair(); // shutdown() needs a socket, not a pipe
+        requestSocket = cast(int) pair[0].handle;
+        scope (exit)
+        {
+            requestSocket = -1;
+            pair[0].close();
+            pair[1].close();
+        }
+        abortInFlightRequest();
+        char[8] buf;
+        assert(pair[0].receive(buf) == 0); // EOF: read side shut
+        abortInFlightRequest(); // idle: nothing to shut
     }
 
     @("parseReply tolerates a null content with no tool calls")

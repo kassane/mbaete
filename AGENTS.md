@@ -37,8 +37,9 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
 - assistant content sanitizer (`_sanitize_assistant_content` + leaked-head strips) -> `source/sanitize.d` (light head pass always on; full pass behind `--sanitize-thinking` / `sanitize_thinking`)
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
-- CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants
-- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume + system-prompt assembly done: evidence line, file-mode note, date, resume block last; instruction-file loading and lifecycle pending) and `source/cache.d` (wired: consulted before each request, on by default,
+- CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants; `--version` prints `productName versionString`, kept in step with dub.json at every release
+- REPL interrupt (Ctrl-C/Esc) -> `app.d`: SIGINT handler sets a flag and calls `provider.abortInFlightRequest` (curl retries interrupted reads, so the request socket must be shut down); idle reads fail with EINTR and the line is abandoned
+- `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume + system-prompt assembly done: evidence line, instruction files, file-mode note, date, resume block last; instruction loading done per the reference module (discovery order, whole-file caps, wrappers, --no-instructions); /remember lifecycle deferred) and `source/cache.d` (wired: consulted before each request, on by default,
   `--no-cache` bypasses)
 - sprachspiel `context_overflow.rs` -> `source/context.d` (byte budget per
   request: `context_window` config x bytesPerToken, prune old tool results
@@ -47,7 +48,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `sodium` (cr
   face value (no body read); Layer-1/2 summarization NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
-- `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there
+- `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there; instruction admission stays advisory while the byte fallback is the only encoder
 - Deferred: `a2a_*`, `acp_server`, `mcp_client`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
 - Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)
 

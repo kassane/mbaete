@@ -4,6 +4,8 @@ import std.format : format;
 import std.json : JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
+
+import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
 import std.file : getcwd;
 import std.string : strip;
 import std.net.curl : HTTPStatusException;
@@ -11,19 +13,35 @@ import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
-import mbaete.cli : CliError, CliOptions, helpText, parseCli, taskFromInput;
+import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
+    taskFromInput, versionString;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
-import mbaete.session : appendHistory, buildSystemPrompt, loadContinue, writeContinue;
+import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
+    loadContinue, loadInstructions, writeContinue;
 import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
-import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock, header,
-    isTerminal, prompt, promptEcho, turnRule;
+import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
+    escapeKey, header, interruptedLine, isTerminal, prompt, promptEcho, turnRule;
 
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
 enum contextRetryDivisor = 4;
+
+/// Set by the SIGINT handler: the loop turns it into an interrupted
+/// turn or an abandoned line, never a killed process.
+private bool interruptRequested;
+
+/// Ctrl-C lands here instead of killing the run: the flag records it,
+/// and closing the request's socket makes a model that has not answered
+/// yet fail fast. A blocked read wakes with EINTR either way, and the
+/// loop decides what the signal means.
+extern (C) private void interruptHandler(int)
+{
+    interruptRequested = true;
+    abortInFlightRequest();
+}
 
 int main(string[] args)
 {
@@ -31,11 +49,16 @@ int main(string[] args)
     try
         opts = parseCli(args);
     catch (CliError e)
-        {
-            stderr.writeln("error: ", e.msg);
-            stderr.writeln("run 'mbaete --help' for usage");
-            return 1;
-        }
+    {
+        stderr.writeln("error: ", e.msg);
+        stderr.writeln("run 'mbaete --help' for usage");
+        return 1;
+    }
+    if (opts.versionRequested)
+    {
+        writeln(productName ~ " " ~ versionString);
+        return 0;
+    }
     if (opts.helpRequested)
     {
         writeln(helpText);
@@ -52,7 +75,8 @@ int main(string[] args)
 
     auto cfg = loadConfig(getcwd());
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
-    auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl : cfg.baseUrl,
+    auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl
+            : cfg.baseUrl,
         opts.apiKey.length ? opts.apiKey : cfg.apiKey);
     provider.temperature = pickTemperature(opts.temperature, cfg.temperature);
     // Either source turns the aggressive sanitizer on; the light head pass
@@ -84,9 +108,28 @@ int main(string[] args)
     scope (exit)
         if (provider.cache !is null)
             provider.cache.close();
+    // Instruction files load once, before the first request: rules the
+    // run must carry. A set that will not load whole stops the run; a
+    // file that cannot be read at all is reported and treated as absent.
+    string instructions;
+    if (!opts.noInstructions && !cfg.noInstructions)
+    {
+        try
+        {
+            const set = loadInstructions(ctx.baseDir, cfg.configDir, getcwd());
+            foreach (msg; set.skipped)
+                stderr.writeln("instruction file not loaded: ", msg);
+            instructions = set.text;
+        }
+        catch (InstructionLoadError e)
+        {
+            stderr.writeln("error: ", e.msg);
+            return 1;
+        }
+    }
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
-    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode);
+    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode, instructions);
     ChatMessage[] messages = [systemChatMessage(systemText)];
 
     if (task !is null)
@@ -101,7 +144,7 @@ int main(string[] args)
     {
         chrome.writeln(banner(colorFor(chrome)));
         chrome.writeln(header(provider.model, contextBudget / bytesPerToken,
-            colorFor(chrome)));
+                colorFor(chrome)));
     }
 
     // The terminal driver echoes typed input, so the submitted line is
@@ -109,6 +152,12 @@ int main(string[] args)
     // the only exit; an empty line just asks again.
     const interactive = stdinIsTty();
     const echoedOnStdout = interactive && isTerminal(stdout);
+    if (interactive)
+    {
+        sigaction_t act;
+        act.sa_handler = &interruptHandler;
+        sigaction(SIGINT, &act, null);
+    }
     while (true)
     {
         if (interactive)
@@ -116,7 +165,23 @@ int main(string[] args)
             chrome.write(prompt(colorFor(chrome)));
             chrome.flush();
         }
-        auto line = readln();
+        string line;
+        try
+            line = readln();
+        catch (StdioException)
+        {
+            // Ctrl-C interrupts the read: the typed line is abandoned
+            // and the prompt asks again. Only Ctrl-D ends the session.
+            interruptRequested = false;
+            chrome.writeln(interruptedLine(colorFor(chrome)));
+            continue;
+        }
+        if (line !is null && interactive && line.strip() == escapeKey)
+        {
+            // Esc then Enter abandons the line too.
+            chrome.writeln(interruptedLine(colorFor(chrome)));
+            continue;
+        }
         if (line is null)
         {
             if (interactive)
@@ -132,12 +197,13 @@ int main(string[] args)
         if (!echoedOnStdout)
             stdout.writeln(promptEcho(question, colorFor(stdout)));
 
+        interruptRequested = false; // an interrupt spent last turn is not owed
         messages ~= userChatMessage(question);
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
                 opts.maxTurns, contextBudget, TurnView(stdout, cleanThinking,
-                colorFor(stdout)));
+                    colorFor(stdout)));
             if (answer.length)
             {
                 stdout.writeln(answerBlock(answer, colorFor(stdout)));
@@ -147,7 +213,18 @@ int main(string[] args)
                 writeContinue(ctx.baseDir, messages); // turn cap: no answer
         }
         catch (Exception e)
-            stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+        {
+            if (interruptRequested)
+            {
+                // Ctrl-C mid-turn: the request or a tool failed on the
+                // signal. Keep the state so the next start resumes.
+                interruptRequested = false;
+                stdout.writeln(interruptedLine(colorFor(stdout)));
+                writeContinue(ctx.baseDir, messages);
+            }
+            else
+                stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+        }
     }
 }
 
@@ -199,10 +276,10 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     foreach (turn; 0 .. maxTurns)
     {
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
-            contextBudget / bytesPerToken, view.color));
+                contextBudget / bytesPerToken, view.color));
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
-        reply.content = view.cleanThinking ? sanitizeThinking(reply.content)
-            : stripLeakedHeads(reply.content);
+        reply.content = view.cleanThinking ? sanitizeThinking(reply.content) : stripLeakedHeads(
+            reply.content);
 
         if (reply.toolCalls.length == 0)
         {
@@ -250,8 +327,8 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     {
         if (fitted.prunedResults || fitted.droppedMessages || !fitted.fits)
             view.context(format("%s tool results pruned, %s messages held back%s",
-                fitted.prunedResults, fitted.droppedMessages,
-                fitted.fits ? "" : "; still over budget"));
+                    fitted.prunedResults, fitted.droppedMessages,
+                    fitted.fits ? "" : "; still over budget"));
     }
 
     auto request = fitRequest(messages, contextBudget);
@@ -267,7 +344,7 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
             throw e; // nothing left to cut; the refusal would repeat
         report(smaller);
         view.context(format("request refused (%s), one retry with a smaller view",
-            e.status));
+                e.status));
         return provider.chat(smaller.messages, schemas);
     }
 }

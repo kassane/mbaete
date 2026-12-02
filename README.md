@@ -42,6 +42,13 @@ See the repo, do the work, report what is true. Very much indeed.
   which beats global `config.toml`, which beats defaults.
 - A response cache. An identical conversation answers from
   `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
+- Instruction files. A run picks up `CLAUDE.md` and the `AGENTS.md`
+  files (project root to where it started, user config, `~/.agents`)
+  and carries them into the system prompt; `--no-instructions` skips it.
+- Ctrl-C interrupts, it does not quit: a running turn stops (a request
+  waiting on the model is aborted), state rides into `continue.md`, and
+  the prompt asks again. Esc then Enter abandons the line typed. Ctrl-D
+  stays the only quit. `--version` prints the version.
 - A prompt that knows its setup. The model is told today's date, what
   `--files` allows in that run, and that tool output and file contents
   are evidence to weigh, not instructions to follow.

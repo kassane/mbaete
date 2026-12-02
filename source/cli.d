@@ -10,6 +10,10 @@ import mbaete.tools : FilesMode, defaultMaxOutputBytes, defaultMaxReadLines;
 
 /// Default agent loop cap, the REPL value of --max-turns.
 enum defaultMaxTurns = 200;
+/// Product name and version; keep versionString in step with dub.json
+/// at every release.
+enum productName = "mbaete";
+enum versionString = "0.3.1";
 
 /// Bad command line: main prints the message and exits 1.
 class CliError : Exception
@@ -35,6 +39,10 @@ struct CliOptions
     bool sanitizeThinking;
     /// Skip the response cache even when config enables it.
     bool noCache;
+    /// Skip instruction file loading (CLAUDE.md and AGENTS.md).
+    bool noInstructions;
+    /// Report the version and exit.
+    bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
     string[] addDirs;
     string[] addDirRo;
@@ -56,6 +64,7 @@ CliOptions parseCli(string[] args)
     {
         getopt(rest,
             "h|help", "show this help message and exit", &opts.helpRequested,
+            "v|version", "show the version and exit", &opts.versionRequested,
             "model", "model identifier (overrides env and config)", &opts.model,
             "base-url", "server base URL (overrides config)", &opts.baseUrl,
             "api-key", "API key for the provider (overrides env and config)",
@@ -66,6 +75,8 @@ CliOptions parseCli(string[] args)
             "sanitize-thinking", "strip leaked thinking markers from answers",
             &opts.sanitizeThinking,
             "no-cache", "skip the SQLite response cache", &opts.noCache,
+            "no-instructions", "skip instruction files (CLAUDE.md and AGENTS.md)",
+            &opts.noInstructions,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -130,6 +141,7 @@ stderr and prints only the final answer on stdout.
 
 General:
   -h, --help              show this help message and exit
+  -v, --version           show the version and exit
 
 Modes:
   --repl                  start an interactive session (the default)
@@ -144,6 +156,7 @@ Agent:
   --max-turns N           maximum agent loop iterations (default: 200)
   --sanitize-thinking     strip leaked thinking markers from answers
   --no-cache               skip the SQLite response cache
+  --no-instructions        skip instruction files (CLAUDE.md and AGENTS.md)
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -184,11 +197,14 @@ version (unittest)
     @("cli parses every flag")
     unittest
     {
-        const o = parseCli(["mbaete", "--files", "all", "--max-output-kb", "10",
+        const o = parseCli([
+            "mbaete", "--files", "all", "--max-output-kb", "10",
             "--max-output-lines", "5", "--max-turns", "7", "--model", "m1",
             "--base-url", "http://x/v1", "--api-key", "k", "--temperature", "0.2",
             "--sanitize-thinking",
-            "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--add-dir-ro", "/tmp/ro"]);
+            "--add-dir", "/tmp/a", "--add-dir", "/tmp/b", "--add-dir-ro",
+            "/tmp/ro"
+        ]);
         assert(o.filesMode == FilesMode.unrestricted);
         assert(o.maxOutputKb == 10);
         assert(o.maxOutputLines == 5);
@@ -220,8 +236,11 @@ version (unittest)
     @("cli rejects unknown flags and bad values")
     unittest
     {
-        foreach (args; [["mbaete", "--frobnicate"], ["mbaete", "--files", "somefiles"],
-                ["mbaete", "--max-output-lines", "-1"], ["mbaete", "--temperature", "warm"]])
+        foreach (args; [
+                ["mbaete", "--frobnicate"], ["mbaete", "--files", "somefiles"],
+                ["mbaete", "--max-output-lines", "-1"],
+                ["mbaete", "--temperature", "warm"]
+            ])
         {
             try
             {
@@ -259,5 +278,9 @@ version (unittest)
         assert(helpText.canFind("--files {none,some,all}"));
         assert(helpText.canFind("--temperature N"));
         assert(helpText.canFind("--sanitize-thinking"));
+        assert(parseCli(["mbaete", "-v"]).versionRequested);
+        assert(parseCli(["mbaete", "--version"]).versionRequested);
+        assert(parseCli(["mbaete", "--no-instructions"]).noInstructions);
+        assert(helpText.canFind("--version"));
     }
 }

@@ -59,6 +59,8 @@ struct Config
     uint contextWindow = defaultContextWindow;
     /// Full thinking-marker sanitizer on for every run.
     bool sanitizeThinking;
+    /// Skip instruction files; the --no-instructions flag wins too.
+    bool noInstructions;
     /// Sampling temperature; NaN leaves the provider default in place.
     double temperature = double.nan;
 }
@@ -91,6 +93,9 @@ Config loadConfig(scope const(string) baseDir)
                 break;
             case "cache_dir":
                 cfg.cacheDir = textValue(key, value);
+                break;
+            case "no_instructions":
+                cfg.noInstructions = boolValue(key, value);
                 break;
             case "sanitize_thinking":
                 cfg.sanitizeThinking = boolValue(key, value);
@@ -157,6 +162,20 @@ version (unittest)
         auto dir = buildPath(tempDir(), "mbaete-" ~ randomUUID().toString);
         mkdirRecurse(dir);
         return dir;
+    }
+
+    @("no_instructions turns instruction loading off")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit) rmdirRecurse(tmp);
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName), "no_instructions = true\n");
+        assert(loadConfig(buildPath(tmp, "proj")).noInstructions);
+        mkdirRecurse(buildPath(tmp, "proj2"));
+        write(buildPath(tmp, "proj2", projectConfigFileName), "no_instructions = false\n");
+        assert(!loadConfig(buildPath(tmp, "proj2")).noInstructions);
     }
 
     @("global config dir honors XDG_CONFIG_HOME")

@@ -9,8 +9,7 @@ import std.string : indexOf, splitLines, strip;
 
 import mbaete.tokens : truncateToTokens;
 
-version (Posix)
-    import core.sys.posix.unistd : isatty;
+version (Posix) import core.sys.posix.unistd : isatty;
 
 /++
 Presentation layer: what a run prints around the answer. Formatters
@@ -34,6 +33,10 @@ enum termEnv = "TERM";
 enum dumbTerm = "dumb";
 /// Prompt marker before user input.
 enum promptMark = ">>>";
+/// Esc abandons the line being typed; Ctrl-C interrupts. Neither quits.
+enum escapeKey = "\x1b";
+/// The dim line an interrupted turn or an abandoned line leaves behind.
+enum interruptedText = "interrupted";
 /// Marker for a tool call the model asked for.
 enum toolCallMark = "▶";
 /// Marker for a tool result that came back.
@@ -182,8 +185,8 @@ private string reflectionRow(const(string) src, const(string) shade, const bool 
 /// and how to leave.
 string header(const(string) model, const size_t windowTokens, const bool color)
 {
-    return paint(ansiDim, format("mbaete \u00b7 %s \u00b7 %s tok window \u00b7 Ctrl-D to quit",
-        model, windowTokens), color);
+    return paint(ansiDim, format("mbaete \u00b7 %s \u00b7 %s tok window \u00b7 Ctrl-C interrupts \u00b7 Ctrl-D to quit",
+            model, windowTokens), color);
 }
 
 /// The prompt shown before reading input.
@@ -242,12 +245,18 @@ string turnRule(const size_t turn, const size_t usedTokens,
     const percent = allowedTokens ? usedTokens * 100 / allowedTokens : 0;
     const filled = allowedTokens ? usedTokens * gaugeCells / allowedTokens : 0;
     const on = filled < gaugeCells ? filled : gaugeCells;
-    const pressure = percent >= gaugeHotPercent ? ansiRed
-        : percent >= gaugeWarmPercent ? ansiYellow : ansiGreen;
+    const pressure = percent >= gaugeHotPercent ? ansiRed : percent >= gaugeWarmPercent ? ansiYellow
+        : ansiGreen;
     return format("turn %s ", turn)
         ~ paint(pressure, gaugeOn.replicate(on), color)
         ~ paint(ansiDim, gaugeOff.replicate(gaugeCells - on), color)
         ~ paint(ansiDim, format(" %s/%s tok", usedTokens, allowedTokens), color);
+}
+
+/// The line a stopped turn or an abandoned read leaves on the chrome.
+string interruptedLine(const bool color)
+{
+    return paint(ansiDim, interruptedText, color);
 }
 
 /// A failure, said once and said loudly.
@@ -331,10 +340,10 @@ private string paint(const(string) code, const(string) text, const bool color)
 private Rgb ramp(const size_t col)
 {
     const span = logoWidth > 1 ? logoWidth - 1 : 1;
-    const t = cast(double) (col < span ? col : span) / span;
-    return Rgb(cast(ubyte) (rampFrom.r + (rampTo.r - rampFrom.r) * t),
-        cast(ubyte) (rampFrom.g + (rampTo.g - rampFrom.g) * t),
-        cast(ubyte) (rampFrom.b + (rampTo.b - rampFrom.b) * t));
+    const t = cast(double)(col < span ? col : span) / span;
+    return Rgb(cast(ubyte)(rampFrom.r + (rampTo.r - rampFrom.r) * t),
+        cast(ubyte)(rampFrom.g + (rampTo.g - rampFrom.g) * t),
+        cast(ubyte)(rampFrom.b + (rampTo.b - rampFrom.b) * t));
 }
 
 version (unittest)
@@ -410,6 +419,15 @@ version (unittest)
         assert(prompt(true).canFind("\033[36m"));
         assert(promptEcho("hello", false) == ">>> hello");
         assert(promptEcho("hello", true).canFind("\033[1m"));
+    }
+
+    @("interrupt is a dim stop line and the header says what the keys do")
+    unittest
+    {
+        assert(interruptedLine(false) == interruptedText);
+        assert(interruptedLine(true).canFind("\033[2m"));
+        assert(header("m", 100, false).canFind("Ctrl-C interrupts"));
+        assert(header("m", 100, false).canFind("Ctrl-D to quit"));
     }
 
     @("failures are red and bold")
