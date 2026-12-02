@@ -41,6 +41,11 @@ struct CliOptions
     bool noCache;
     /// Skip instruction file loading (CLAUDE.md and AGENTS.md).
     bool noInstructions;
+    /// Skip configured MCP servers entirely.
+    bool noMcp;
+    /// Connect MCP servers declared in the project config (opt-in: a
+    /// cloned repository must not get a command executed by default).
+    bool mcpProject;
     /// Report the version and exit.
     bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
@@ -77,6 +82,9 @@ CliOptions parseCli(string[] args)
             "no-cache", "skip the SQLite response cache", &opts.noCache,
             "no-instructions", "skip instruction files (CLAUDE.md and AGENTS.md)",
             &opts.noInstructions,
+            "no-mcp", "skip configured MCP servers", &opts.noMcp,
+            "mcp-project", "connect MCP servers declared in the project config",
+            &opts.mcpProject,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -157,6 +165,8 @@ Agent:
   --sanitize-thinking     strip leaked thinking markers from answers
   --no-cache               skip the SQLite response cache
   --no-instructions        skip instruction files (CLAUDE.md and AGENTS.md)
+  --no-mcp                skip configured MCP servers
+  --mcp-project           connect MCP servers declared in the project config
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -251,6 +261,16 @@ version (unittest)
             {
             }
         }
+    }
+
+    @("cli maps the mcp flags")
+    unittest
+    {
+        assert(parseCli(["m", "--no-mcp"]).noMcp);
+        assert(!parseCli(["m"]).noMcp);
+        assert(parseCli(["m", "--mcp-project"]).mcpProject);
+        assert(!parseCli(["m"]).mcpProject);
+        assert(helpText.canFind("--no-mcp") && helpText.canFind("--mcp-project"));
     }
 
     @("task input: positional wins, --repl forces interactive")

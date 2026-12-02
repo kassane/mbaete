@@ -17,6 +17,7 @@ import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
     taskFromInput, versionString;
 import mbaete.config : findProjectRoot, loadConfig;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
+import mbaete.mcp : McpClient;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
@@ -73,7 +74,7 @@ int main(string[] args)
     if (task !is null && !task.length)
         return 0;
 
-    auto cfg = loadConfig(getcwd());
+    auto cfg = loadConfig(getcwd(), opts.mcpProject);
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
     auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl
             : cfg.baseUrl,
@@ -95,6 +96,22 @@ int main(string[] args)
     }
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
+
+    // MCP servers connect before any turn: their tools join the catalog
+    // and their calls route through ctx.mcp. A server that fails to
+    // start is skipped; the flags opt out entirely.
+    McpClient mcpClient;
+    if (!opts.noMcp && !cfg.noMcp && cfg.mcpServers.length)
+    {
+        mcpClient = new McpClient(cfg.mcpServers, productName, versionString);
+        mcpClient.connectAll();
+        foreach (schema; mcpClient.schemas())
+            schemas.array ~= schema;
+    }
+    scope (exit)
+        if (mcpClient !is null)
+            mcpClient.close();
+    ctx.mcp = mcpClient;
 
     // The response cache opens once per run. One that will not open must
     // not stop the run: the failure only disables caching.
@@ -301,7 +318,8 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         foreach (call; reply.toolCalls)
         {
             const verdict = guard.inspect(call.name, call.arguments,
-                isMutatingTool(call.name));
+                isMutatingTool(call.name)
+                    || (ctx.mcp !is null && ctx.mcp.isMutating(call.name)));
             view.toolCall(call.name, call.arguments);
             auto elapsed = StopWatch(AutoStart.yes);
             auto result = verdict.suppress ? verdict.reason : runTool(call, ctx);

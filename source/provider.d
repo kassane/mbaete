@@ -1,16 +1,24 @@
 module mbaete.provider;
 
 import std.math : isNaN;
-import std.net.curl : post, HTTP;
-import core.time : minutes;
+import std.net.curl : HTTPStatusException, post, HTTP;
+import core.time : dur, minutes, Duration;
+import core.thread : Thread;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
+import std.random : uniform01;
+import std.format : format;
+import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
 import mbaete.cache : CacheException, CacheHit, LLMCache;
 
 /// The socket a request is blocked on, -1 when none is in flight.
 private int requestSocket = -1;
+
+/// Set when Ctrl-C lands with no request on the wire (a retry sleep);
+/// the retry loop reads it and gives up instead of re-sending.
+private bool requestAbandoned = false;
 
 /// Shut down the receive side only.
 enum shutRead = 0;
@@ -26,6 +34,7 @@ request stalled, because curl retries its interrupted reads.
 +/
 void abortInFlightRequest()
 {
+    requestAbandoned = true;
     if (requestSocket >= 0)
         shutdown(requestSocket, shutRead);
 }
@@ -43,6 +52,10 @@ enum completionPath = "/chat/completions";
 /// load (2+ quiet minutes) trips. Keep both clocks generous instead.
 enum idleTimeout = minutes(10);
 enum requestTimeout = minutes(30);
+/// Transient-status retries: attempts after the first, so 3 sends worst case.
+enum maxTransientRetries = 2;
+enum initialRetryDelay = dur!"msecs"(500);
+enum maxRetryDelay = dur!"msecs"(8000);
 
 /// One tool call the model asked for; arguments is the raw JSON text.
 struct ToolCall
@@ -123,11 +136,12 @@ struct Provider
             requestSocket = cast(int) s;
             return 0;
         });
-        char[] response;
-        try
-            response = post(apiBase ~ completionPath, toJSON(request), http);
-        finally
-            requestSocket = -1;
+        char[] response = postWithRetry(() {
+            requestAbandoned = false; // this send starts fresh
+            scope (exit)
+                requestSocket = -1;
+            return post(apiBase ~ completionPath, toJSON(request), http);
+        });
         auto value = parseJSON(response);
         if (cache !is null)
         {
@@ -142,6 +156,42 @@ struct Provider
             }
         }
         return parseReply(value);
+    }
+}
+
+/// Statuses worth another send (openai-python recipe). The 400/413/422
+/// refusals are not here: chatWithRetry answers those with a smaller view.
+bool isTransientStatus(int status)
+{
+    return status == 408 || status == 409 || status == 429 || status >= 500;
+}
+
+/// Exponential backoff with 0-25% jitter, capped. Phobos exposes only the
+/// status on a failed request, so a server's Retry-After cannot be honored.
+Duration retryDelay(int attempt)
+{
+    long ms = initialRetryDelay.total!"msecs" * (1L << attempt);
+    if (ms > maxRetryDelay.total!"msecs")
+        ms = maxRetryDelay.total!"msecs";
+    ms = cast(long)(ms * (0.75 + 0.25 * uniform01()));
+    return dur!"msecs"(ms);
+}
+
+/// Send once, retrying transient statuses. Ctrl-C (requestAbandoned)
+/// cuts the wait short: an interrupted turn must not re-send.
+private char[] postWithRetry(scope char[]delegate() send)
+{
+    for (int attempt = 0;; ++attempt)
+    {
+        HTTPStatusException failure;
+        try
+            return send();
+        catch (HTTPStatusException e)
+            failure = e;
+        if (requestAbandoned || attempt >= maxTransientRetries
+            || !isTransientStatus(failure.status))
+            throw failure;
+        Thread.sleep(retryDelay(attempt));
     }
 }
 
@@ -335,6 +385,7 @@ version (unittest)
     unittest
     {
         import std.socket : socketPair;
+
         auto pair = socketPair(); // shutdown() needs a socket, not a pipe
         requestSocket = cast(int) pair[0].handle;
         scope (exit)
@@ -347,6 +398,7 @@ version (unittest)
         char[8] buf;
         assert(pair[0].receive(buf) == 0); // EOF: read side shut
         abortInFlightRequest(); // idle: nothing to shut
+        requestAbandoned = false; // this test exercised shutdown, not the retry flag
     }
 
     @("parseReply tolerates a null content with no tool calls")
@@ -355,5 +407,68 @@ version (unittest)
         auto r = parseReply(parseJSON(`{"choices":[{"message":{}}]}`));
         assert(r.content == "");
         assert(r.toolCalls.length == 0);
+    }
+
+    @("transient statuses are 408, 409, 429 and 5xx only")
+    unittest
+    {
+        assert(isTransientStatus(408) && isTransientStatus(409));
+        assert(isTransientStatus(429) && isTransientStatus(500));
+        assert(isTransientStatus(503) && isTransientStatus(599));
+        assert(!isTransientStatus(400) && !isTransientStatus(413));
+        assert(!isTransientStatus(422) && !isTransientStatus(404));
+        assert(!isTransientStatus(301) && !isTransientStatus(200));
+    }
+
+    @("retry backoff grows exponentially with jitter and a cap")
+    unittest
+    {
+        auto ms0 = retryDelay(0).total!"msecs";
+        auto ms1 = retryDelay(1).total!"msecs";
+        assert(ms0 >= 375 && ms0 <= 500, format("%s", ms0));
+        assert(ms1 >= 750 && ms1 <= 1000, format("%s", ms1));
+        auto ms9 = retryDelay(9).total!"msecs";
+        assert(ms9 >= 6000 && ms9 <= 8000, format("%s", ms9)); // cap 8s x jitter 0.75..1
+    }
+
+    @("transient failures retry until the send succeeds")
+    unittest
+    {
+        int calls;
+        auto got = postWithRetry(() {
+            if (++calls < 3)
+                throw new HTTPStatusException(503, "unavailable");
+            return cast(char[]) "ok";
+        });
+        assert(got == "ok");
+        assert(calls == 3);
+    }
+
+    @("a refusal is thrown on the first attempt")
+    unittest
+    {
+        int calls;
+        auto e = collectException!HTTPStatusException(postWithRetry(() {
+                ++calls;
+                throw new HTTPStatusException(400, "bad request");
+                return cast(char[]) null; // types the delegate; unreachable
+            }));
+        assert(e !is null && e.status == 400);
+        assert(calls == 1);
+    }
+
+    @("an abandoned request is never re-sent")
+    unittest
+    {
+        int calls;
+        auto e = collectException!HTTPStatusException(postWithRetry(() {
+                ++calls;
+                requestAbandoned = true; // Ctrl-C lands during the wait
+                throw new HTTPStatusException(429, "slow down");
+                return cast(char[]) null; // types the delegate; unreachable
+            }));
+        assert(e !is null && e.status == 429);
+        assert(calls == 1);
+        requestAbandoned = false; // leave the module clean for other tests
     }
 }

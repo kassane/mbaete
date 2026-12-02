@@ -21,6 +21,7 @@ import std.string : indexOf, lastIndexOf, startsWith, strip, toLower;
 import std.utf : validate;
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
+import mbaete.mcp : McpClient, mcpToolPrefix;
 
 /++
 Tool implementations behind the agent loop: path resolution inside the
@@ -69,6 +70,17 @@ struct ToolContext
     size_t maxOutputBytes = defaultMaxOutputBytes;
     /// Default read_file line window; --max-output-lines sets it.
     long maxReadLines = defaultMaxReadLines;
+    /// Connected MCP client, or null when none is configured.
+    McpClient mcp;
+}
+
+/++
+The MCP client a context carries. The cast is confined here: the loop
+passes `const ToolContext` down while a call drives the client's buffers.
++/
+private McpClient mcpClientOf(const(ToolContext) ctx) @trusted
+{
+    return cast(McpClient) ctx.mcp;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -1730,6 +1742,15 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
     if (args.type != JSONType.object)
         return format("error: tool '%s' raised TypeError: arguments must be a JSON object", name);
 
+    // MCP tools route by namespace before the built-in switch.
+    if (startsWith(name, mcpToolPrefix))
+    {
+        if (ctx.mcp is null)
+            return format(
+                "error: MCP tool '%s' called but no MCP manager is active", name);
+        return mcpClientOf(ctx).call(name, args, ctx.maxOutputBytes);
+    }
+
     switch (name)
     {
     case "read_file":
@@ -2204,5 +2225,15 @@ version (unittest)
         assert(clipped.length < longLine.length);
         assert(clipped.canFind("[+100 chars]"));
         assert(clipLine("short") == "short");
+    }
+
+    @("mcp tools need a connected client")
+    unittest
+    {
+        import std.json : parseJSON;
+
+        auto ctx = ToolContext.init;
+        const reply = dispatch("mcp__s__t", parseJSON("{}"), ctx);
+        assert(reply == "error: MCP tool 'mcp__s__t' called but no MCP manager is active");
     }
 }

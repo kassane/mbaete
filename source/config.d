@@ -1,5 +1,6 @@
 module mbaete.config;
 
+import std.algorithm : sort;
 import std.file : exists, readText;
 import std.path : buildNormalizedPath, buildPath;
 import std.process : environment;
@@ -7,6 +8,7 @@ import std.exception : enforce, assertThrown;
 import std.format : format;
 import toml;
 import mbaete.context : defaultContextWindow;
+import mbaete.mcp : McpServerConfig, parseMcpServers;
 
 enum xdgConfigEnv = "XDG_CONFIG_HOME";
 enum homeEnv = "HOME";
@@ -43,8 +45,9 @@ string findProjectRoot(scope const(string) start)
 }
 
 /++
-Keys mbaete consumes today. Nested tables (mcp_servers, profiles, audit,
-a2a_servers) and path resolution are deferred to their port phases.
+Keys mbaete consumes today. Nested tables (profiles, audit,
+a2a_servers) and path resolution are deferred to their port phases;
+`mcp_servers` parses here and connects through the client.
 +/
 struct Config
 {
@@ -63,10 +66,18 @@ struct Config
     bool noInstructions;
     /// Sampling temperature; NaN leaves the provider default in place.
     double temperature = double.nan;
+    /// Configured MCP servers, name-sorted; project entries win by name.
+    McpServerConfig[] mcpServers;
+    /// Skip MCP entirely; --no-mcp sets the same switch.
+    bool noMcp;
 }
 
-/// Load the global config.toml plus the project mbaete.toml; project keys win.
-Config loadConfig(scope const(string) baseDir)
+/++
+Load the global config.toml plus the project mbaete.toml; project keys win.
+Project `[mcp_servers]` loads only when `allowProjectMcp` (`--mcp-project`)
+says so: a cloned repository must not get a command executed at startup.
++/
+Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
 {
     Config cfg;
     cfg.configDir = globalConfigDir();
@@ -74,7 +85,9 @@ Config loadConfig(scope const(string) baseDir)
         parseIfExists(buildPath(cfg.configDir, configFileName)),
         parseIfExists(buildPath(findProjectRoot(baseDir), projectConfigFileName)),
     ];
-    foreach (table; tables)
+    foreach (i, table; tables)
+    {
+        const fromProject = i == 1;
         foreach (key, value; table)
         {
             switch (key)
@@ -97,6 +110,9 @@ Config loadConfig(scope const(string) baseDir)
             case "no_instructions":
                 cfg.noInstructions = boolValue(key, value);
                 break;
+            case "no_mcp":
+                cfg.noMcp = boolValue(key, value);
+                break;
             case "sanitize_thinking":
                 cfg.sanitizeThinking = boolValue(key, value);
                 break;
@@ -106,11 +122,36 @@ Config loadConfig(scope const(string) baseDir)
             case "context_window":
                 cfg.contextWindow = uintValue(key, value);
                 break;
+            case "mcp_servers":
+                if (fromProject && !allowProjectMcp)
+                    break;
+                mergeMcpServers(cfg.mcpServers, parseMcpServers(value));
+                break;
             default:
                 break;
             }
         }
+    }
+    sort!((a, b) => a.name < b.name)(cfg.mcpServers);
     return cfg;
+}
+
+/// Later tables replace earlier entries with the same name (project wins).
+private void mergeMcpServers(ref McpServerConfig[] existing, McpServerConfig[] added)
+{
+    foreach (srv; added)
+    {
+        bool replaced;
+        foreach (ref e; existing)
+            if (e.name == srv.name)
+            {
+                e = srv;
+                replaced = true;
+                break;
+            }
+        if (!replaced)
+            existing ~= srv;
+    }
 }
 
 private TOMLValue[string] parseIfExists(scope const(string) path)
@@ -280,5 +321,55 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
         write(buildPath(tmp, "xdg", "mbaete", configFileName), "model = 42\n");
         assertThrown!(Exception)(loadConfig(tmp));
+    }
+
+    @("project mcp_servers need --mcp-project and win by name")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "[mcp_servers.g]\ncommand = \"gcmd\"\n\n"
+            ~ "[mcp_servers.only_global]\ncommand = \"gc\"\n");
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "[mcp_servers.g]\ncommand = \"pcmd\"\n\n"
+            ~ "[mcp_servers.only_project]\ncommand = \"pc\"\n");
+
+        // Without the flag a cloned repo's commands never load: the
+        // global pair survives, the project pair is dropped.
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.mcpServers.length == 2);
+        assert(cfg.mcpServers[0].name == "g" && cfg.mcpServers[0].command == "gcmd");
+        assert(cfg.mcpServers[1].name == "only_global");
+        // With it, project definitions win and the catalog is name-sorted.
+        cfg = loadConfig(buildPath(tmp, "proj"), true);
+        assert(cfg.mcpServers.length == 3);
+        assert(cfg.mcpServers[0].name == "g" && cfg.mcpServers[0].command == "pcmd");
+        assert(cfg.mcpServers[1].name == "only_global");
+        assert(cfg.mcpServers[2].name == "only_project");
+    }
+
+    @("no_mcp disables the client")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName), "no_mcp = true\n");
+        assert(loadConfig(buildPath(tmp, "proj")).noMcp);
     }
 }

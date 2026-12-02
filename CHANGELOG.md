@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- MCP client over stdio (`source/mcp.d`): `[mcp_servers.<name>]` entries
+  in the config spawn a server, complete the initialize handshake, and
+  advertise their tools as `mcp__<server>__<tool>`. Calls route to the
+  owning server with a 120s timeout, results reach the model under the
+  `[UNTRUSTED EXTERNAL CONTENT]` header, and a server that crashes only
+  loses its own tools (the rest answer with an error instead of blocking
+  the run). Servers inherit a whitelisted environment (HOME, LOGNAME,
+  PATH, SHELL, TERM, USER) so provider keys never reach them. Project
+  `[mcp_servers]` loads only with `--mcp-project`, so a cloned
+  repository cannot execute commands by default; `--no-mcp` or
+  `no_mcp = true` skips all servers.
+- Transient provider failures retry with backoff (`postWithRetry` in
+  `source/provider.d`): 408, 409, 429, 5xx and dropped connections are
+  retried with exponential delay and jitter unless an interrupt
+  abandoned the request.
+
 ## 0.3.1 (2026-12-01)
 
 Added:
