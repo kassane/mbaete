@@ -42,9 +42,12 @@ See the repo, do the work, report what is true. Very much indeed.
   which beats global `config.toml`, which beats defaults. The project
   file never supplies `base_url`, `api_key` or `cache_dir`, and its
   `[mcp_servers]` needs `--mcp-project`.
-- MCP tools over stdio. `[mcp_servers.<name>]` entries spawn a server
-  and its tools show up as `mcp__<server>__<tool>`; every result comes
-  back under an untrusted-content header. Project servers load only
+- MCP tools over stdio or streamable HTTP. `[mcp_servers.<name>]`
+  entries spawn a server or name a `url`, and their tools show up as
+  `mcp__<server>__<tool>`; every result comes back under an
+  untrusted-content header, and a large one spills to a file the model
+  reads back with a preview. `.mbaete/mcp.json` merges extra servers
+  (`--mcp-config FILE` replaces that lookup). Project servers load only
   with `--mcp-project` (a cloned repo runs nothing by default), and
   `--no-mcp` turns the whole lot off.
 - A response cache. An identical conversation answers from

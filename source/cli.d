@@ -46,6 +46,8 @@ struct CliOptions
     /// Connect MCP servers declared in the project config (opt-in: a
     /// cloned repository must not get a command executed by default).
     bool mcpProject;
+    /// Replace the default .mbaete/mcp.json lookup with this file.
+    string mcpConfig;
     /// Report the version and exit.
     bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
@@ -85,6 +87,8 @@ CliOptions parseCli(string[] args)
             "no-mcp", "skip configured MCP servers", &opts.noMcp,
             "mcp-project", "connect MCP servers declared in the project config",
             &opts.mcpProject,
+            "mcp-config", "path to an MCP JSON config file (replaces the "
+                ~ ".mbaete/mcp.json lookup)", &opts.mcpConfig,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -167,6 +171,8 @@ Agent:
   --no-instructions        skip instruction files (CLAUDE.md and AGENTS.md)
   --no-mcp                skip configured MCP servers
   --mcp-project           connect MCP servers declared in the project config
+  --mcp-config FILE       path to an MCP JSON config file (replaces the
+                          .mbaete/mcp.json lookup)
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -270,7 +276,10 @@ version (unittest)
         assert(!parseCli(["m"]).noMcp);
         assert(parseCli(["m", "--mcp-project"]).mcpProject);
         assert(!parseCli(["m"]).mcpProject);
-        assert(helpText.canFind("--no-mcp") && helpText.canFind("--mcp-project"));
+        assert(parseCli(["m", "--mcp-config", "x.json"]).mcpConfig == "x.json");
+        assert(!parseCli(["m"]).mcpConfig.length);
+        assert(helpText.canFind("--no-mcp") && helpText.canFind("--mcp-project")
+                && helpText.canFind("--mcp-config FILE"));
     }
 
     @("task input: positional wins, --repl forces interactive")

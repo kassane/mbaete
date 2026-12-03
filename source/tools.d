@@ -1748,7 +1748,9 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         if (ctx.mcp is null)
             return format(
                 "error: MCP tool '%s' called but no MCP manager is active", name);
-        return mcpClientOf(ctx).call(name, args, ctx.maxOutputBytes);
+        // MCP results size-guard themselves: spill at 20KB, not the
+        // built-in inline cap, so maxOutputBytes does not apply here.
+        return mcpClientOf(ctx).call(name, args);
     }
 
     switch (name)

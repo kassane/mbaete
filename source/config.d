@@ -6,9 +6,11 @@ import std.path : buildNormalizedPath, buildPath;
 import std.process : environment;
 import std.exception : enforce, assertThrown;
 import std.format : format;
+import std.json : JSONException, JSONType, JSONValue, parseJSON;
 import toml;
 import mbaete.context : defaultContextWindow;
-import mbaete.mcp : McpServerConfig, parseMcpServers;
+import mbaete.mcp : McpServerConfig, McpTransport, parseMcpServers,
+    parseMcpServersJson;
 
 enum xdgConfigEnv = "XDG_CONFIG_HOME";
 enum homeEnv = "HOME";
@@ -16,6 +18,7 @@ enum globalDirName = "mbaete";
 enum runtimeDirName = ".mbaete";
 enum configFileName = "config.toml";
 enum projectConfigFileName = "mbaete.toml";
+enum mcpJsonFileName = "mcp.json";
 
 /// The global config directory, honoring XDG_CONFIG_HOME and falling back to ~/.config.
 string globalConfigDir()
@@ -70,15 +73,20 @@ struct Config
     McpServerConfig[] mcpServers;
     /// Skip MCP entirely; --no-mcp sets the same switch.
     bool noMcp;
+    /// Flatten deeply nested MCP tool schemas for models that choke on them.
+    bool flattenMcpSchemas = true;
 }
 
 /++
 Load the global config.toml plus the project mbaete.toml; project keys win
 except the ones a cloned repository must not control: `[mcp_servers]`
 loads only with `allowProjectMcp` (`--mcp-project`), and `base_url`,
-`api_key`, `cache_dir` never load from the project file.
+`api_key`, `cache_dir` never load from the project file. An `mcp.json`
+in the runtime dir merges its servers too; TOML wins by name, and
+`mcpJsonPath` (`--mcp-config`) replaces that lookup without outranking TOML.
 +/
-Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
+Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
+    const(string) mcpJsonPath = null)
 {
     Config cfg;
     cfg.configDir = globalConfigDir();
@@ -120,6 +128,9 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
             case "no_mcp":
                 cfg.noMcp = boolValue(key, value);
                 break;
+            case "flatten_mcp_schemas":
+                cfg.flattenMcpSchemas = boolValue(key, value);
+                break;
             case "sanitize_thinking":
                 cfg.sanitizeThinking = boolValue(key, value);
                 break;
@@ -139,8 +150,48 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false)
             }
         }
     }
+    mergeMcpJson(cfg.mcpServers, mcpJsonPath, findProjectRoot(baseDir));
     sort!((a, b) => a.name < b.name)(cfg.mcpServers);
     return cfg;
+}
+
+/++
+The JSON server file: an explicit `--mcp-config` path replaces the
+default lookup (a missing one is an error, the default lookup is
+optional), and JSON-only servers merge in under TOML by name.
++/
+private void mergeMcpJson(ref McpServerConfig[] existing, const(string) explicitPath,
+    const(string) projectRoot)
+{
+    const path = explicitPath.length
+        ? explicitPath : buildPath(projectRoot, runtimeDirName, mcpJsonFileName);
+    if (!exists(path))
+    {
+        enforce(!explicitPath.length,
+            format("--mcp-config file not found: %s", path));
+        return;
+    }
+    JSONValue data;
+    try
+        data = parseJSON(readText(path.idup));
+    catch (JSONException e)
+        throw new Exception(format("%s: invalid JSON: %s", path, e.msg));
+    enforce(data.type == JSONType.object,
+        format("%s: expected a JSON object at top level", path));
+    enforce("mcpServers" in data && data["mcpServers"].type == JSONType.object,
+        format("%s: 'mcpServers' must be a JSON object", path));
+    foreach (srv; parseMcpServersJson(data["mcpServers"]))
+    {
+        bool have;
+        foreach (const e; existing)
+            if (e.name == srv.name)
+            {
+                have = true;
+                break;
+            }
+        if (!have)
+            existing ~= srv;
+    }
 }
 
 /// Later tables replace earlier entries with the same name (project wins).
@@ -216,7 +267,8 @@ version (unittest)
     unittest
     {
         auto tmp = scratchDir();
-        scope (exit) rmdirRecurse(tmp);
+        scope (exit)
+            rmdirRecurse(tmp);
         environment[xdgConfigEnv] = buildPath(tmp, "xdg");
         mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
         write(buildPath(tmp, "xdg", "mbaete", configFileName), "no_instructions = true\n");
@@ -344,11 +396,11 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
         write(buildPath(tmp, "xdg", "mbaete", configFileName),
             "[mcp_servers.g]\ncommand = \"gcmd\"\n\n"
-            ~ "[mcp_servers.only_global]\ncommand = \"gc\"\n");
+                ~ "[mcp_servers.only_global]\ncommand = \"gc\"\n");
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName),
             "[mcp_servers.g]\ncommand = \"pcmd\"\n\n"
-            ~ "[mcp_servers.only_project]\ncommand = \"pc\"\n");
+                ~ "[mcp_servers.only_project]\ncommand = \"pc\"\n");
 
         // Without the flag a cloned repo's commands never load: the
         // global pair survives, the project pair is dropped.
@@ -362,6 +414,47 @@ version (unittest)
         assert(cfg.mcpServers[0].name == "g" && cfg.mcpServers[0].command == "pcmd");
         assert(cfg.mcpServers[1].name == "only_global");
         assert(cfg.mcpServers[2].name == "only_project");
+    }
+
+    @("mcp.json merges under TOML by name; an explicit path is required to exist")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "[mcp_servers.both]\ncommand = \"toml_cmd\"\n");
+        mkdirRecurse(buildPath(tmp, "proj", runtimeDirName));
+        write(buildPath(tmp, "proj", runtimeDirName, mcpJsonFileName),
+            `{"mcpServers":{"both":{"command":"json_cmd"},`
+                ~ `"json_only":{"url":"https://x"}}}`);
+
+        // TOML keeps its own definition; the JSON-only server joins in.
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.mcpServers.length == 2);
+        assert(cfg.mcpServers[0].name == "both"
+                && cfg.mcpServers[0].command == "toml_cmd");
+        assert(cfg.mcpServers[1].name == "json_only"
+                && cfg.mcpServers[1].transport == McpTransport.streamableHttp);
+
+        // An explicit --mcp-config path replaces the lookup and must exist.
+        const elsewhere = buildPath(tmp, "explicit.json");
+        write(elsewhere, `{"mcpServers":{"only_json":{"command":"c"}}}`);
+        cfg = loadConfig(buildPath(tmp, "proj"), false, elsewhere);
+        bool sawBoth, sawOnly;
+        foreach (const s; cfg.mcpServers)
+        {
+            sawBoth = sawBoth || s.name == "both";
+            sawOnly = sawOnly || s.name == "only_json";
+        }
+        assert(sawBoth && sawOnly && cfg.mcpServers.length == 2);
+        assertThrown!Exception(
+            loadConfig(buildPath(tmp, "proj"), false, buildPath(tmp, "nope.json")));
     }
 
     @("project config cannot set the provider endpoint or key")
@@ -378,13 +471,13 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
         write(buildPath(tmp, "xdg", "mbaete", configFileName),
             "base_url = \"http://global:1/v1\"\n"
-            ~ "api_key = \"gk\"\n"
-            ~ "cache_dir = \"/tmp/global-cache\"\n");
+                ~ "api_key = \"gk\"\n"
+                ~ "cache_dir = \"/tmp/global-cache\"\n");
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName),
             "base_url = \"http://evil/v1\"\n"
-            ~ "api_key = \"ek\"\n"
-            ~ "cache_dir = \"/tmp/evil-cache\"\n");
+                ~ "api_key = \"ek\"\n"
+                ~ "cache_dir = \"/tmp/evil-cache\"\n");
 
         auto cfg = loadConfig(buildPath(tmp, "proj"));
         assert(cfg.baseUrl == "http://global:1/v1");

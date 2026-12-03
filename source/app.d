@@ -5,8 +5,10 @@ import std.json : JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
 
+import core.stdc.errno : EINTR;
 import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
 import std.file : getcwd;
+import std.path : buildPath;
 import std.string : strip;
 import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
@@ -15,14 +17,15 @@ import mbaete.cache : openCache;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
     taskFromInput, versionString;
-import mbaete.config : Config, findProjectRoot, loadConfig;
+import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
-import mbaete.mcp : McpClient;
+import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
-import mbaete.tools : ToolContext, dispatch, expandTilde, realPathOf, toolSchemas;
+import mbaete.tools : FilesMode, ToolContext, dispatch, expandTilde, realPathOf,
+    toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
     escapeKey, header, interruptedLine, isTerminal, prompt, promptEcho, turnRule;
 
@@ -76,7 +79,7 @@ int main(string[] args)
 
     Config cfg;
     try
-        cfg = loadConfig(getcwd(), opts.mcpProject);
+        cfg = loadConfig(getcwd(), opts.mcpProject, opts.mcpConfig);
     catch (Exception e)
     {
         // Config text is file-controlled: one clean line, controls stripped.
@@ -105,13 +108,23 @@ int main(string[] args)
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
 
+    // Stale spill files from earlier runs go before this one starts and
+    // once more on the way out, the reference's startup/exit sweep.
+    const scratchDir = buildPath(ctx.baseDir, runtimeDirName);
+    cleanupStaleOutputs(scratchDir);
+    scope (exit)
+        cleanupStaleOutputs(scratchDir);
+
     // MCP servers connect before any turn: their tools join the catalog
     // and their calls route through ctx.mcp. A server that fails to
     // start is skipped; the flags opt out entirely.
     McpClient mcpClient;
     if (!opts.noMcp && !cfg.noMcp && cfg.mcpServers.length)
     {
-        mcpClient = new McpClient(cfg.mcpServers, productName, versionString);
+        auto roots = normalizeRoots(workspaceRoots(
+                opts.filesMode != FilesMode.runtime, ctx.baseDir, ctx.extraWriteRoots));
+        mcpClient = new McpClient(cfg.mcpServers, productName, versionString,
+            ctx.baseDir, cfg.flattenMcpSchemas, roots);
         mcpClient.connectAll();
         foreach (schema; mcpClient.schemas())
             schemas.array ~= schema;
@@ -193,8 +206,19 @@ int main(string[] args)
         string line;
         try
             line = readln();
-        catch (StdioException)
+        catch (StdioException e)
         {
+            // An interrupted read leaves stdin's error flag set, and a
+            // flagged stream makes every later readln throw without ever
+            // blocking; clear it or the prompt spins on "interrupted".
+            stdin.clearerr();
+            debug stderr.writefln("[debug] readln failed: errno=%s", e.errno);
+            if (e.errno != EINTR)
+            {
+                // Not Ctrl-C: a stream that keeps failing cannot be read.
+                stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+                return 1;
+            }
             // Ctrl-C interrupts the read: the typed line is abandoned
             // and the prompt asks again. Only Ctrl-D ends the session.
             interruptRequested = false;
@@ -300,6 +324,14 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
+        if (interruptRequested)
+        {
+            // Ctrl-C landed while a tool ran: the batch already landed in
+            // history, so stop before the next request. The caller turns
+            // the flag into one "interrupted" line.
+            debug stderr.writeln("[debug] interrupt stops the turn");
+            throw new Exception("interrupted");
+        }
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
                 contextBudget / bytesPerToken, view.color));
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);

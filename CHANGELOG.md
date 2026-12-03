@@ -19,6 +19,22 @@ Added:
   `source/provider.d`): 408, 409, 429 and 5xx are retried with
   exponential delay and jitter unless an interrupt abandoned the
   request.
+- MCP streamable-HTTP transport (`source/mcp.d`): a server entry with a
+  `url` connects over HTTP instead of spawning a process, carries the
+  `Mcp-Session-Id` and `Mcp-Protocol-Version` headers, and re-handshakes
+  once when a session goes stale. `sse` is declared but skipped at
+  connect with a notice. `.mbaete/mcp.json` merges extra servers on
+  every run and `--mcp-config FILE` replaces that lookup.
+- Large MCP tool results spill to a file (`source/mcp.d`): a result
+  above 20KB is written to `.mbaete/cmd_output_<hex>.txt` (10MB cap)
+  and the model gets the path plus a 50-line preview instead of a
+  truncated blob; stale files are swept at startup and exit.
+- MCP schema flattening (`flatten_mcp_schemas` in the config, on by
+  default): a nested input schema is rewritten to dotted properties on
+  the way to the model and unflattened on the way back, unless a
+  constraint would not round-trip.
+- Workspace roots reach MCP servers that ask for `roots/list`
+  (`workspaceRoots` in `source/mcp.d`).
 
 Changed:
 
@@ -26,6 +42,14 @@ Changed:
   `cache_dir`: a cloned repository could otherwise redirect the
   provider request and receive the API key. `[mcp_servers]` still
   needs `--mcp-project`.
+
+Fixed:
+
+- Ctrl-C at an idle prompt no longer repeats `interrupted`
+  (`source/app.d`): an interrupted read left stdin's error flag set,
+  so every later read threw without blocking. Ctrl-C during a tool run
+  now also stops before the next request instead of sitting unnoticed
+  until an unrelated error reported it.
 
 ## 0.3.1 (2026-12-01)
 

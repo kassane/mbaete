@@ -29,7 +29,8 @@
 		"-preview=fixImmutableConv"
 	],
 	"libs": [
-		"sqlite3"
+		"sqlite3",
+		"curl"
 	],
 	"dflags-gdc": [
 		"-fpreview=safer",
