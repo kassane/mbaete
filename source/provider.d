@@ -8,6 +8,7 @@ import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
 import std.random : uniform01;
 import std.format : format;
+import std.string : splitLines;
 import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
@@ -300,6 +301,14 @@ private const(JSONValue)* optField(const(JSONValue) v, const(string) key)
 private ChatReply parseReply(const(JSONValue) value)
 {
     ChatReply reply;
+    // A gateway can answer 200 with an error object instead of choices;
+    // its own first line beats the cryptic missing-choices key.
+    if (auto err = optField(value, "error"))
+    {
+        const detail = err.type == JSONType.object ? optField(*err, "message") : err;
+        if (detail !is null && detail.type == JSONType.string)
+            throw new Exception("provider error: " ~ detail.str.splitLines[0]);
+    }
     auto message = value["choices"][0]["message"];
     if (message.type != JSONType.object)
         return reply;
@@ -341,6 +350,16 @@ version (unittest)
         assert(isRejectedRequest(httpUnprocessableEntity));
         assert(!isRejectedRequest(401) && !isRejectedRequest(404));
         assert(!isRejectedRequest(429) && !isRejectedRequest(500));
+    }
+
+    @("a 200 body with an error object reports the provider's own line")
+    unittest
+    {
+        import std.algorithm.searching : canFind;
+        auto body = parseJSON(`{"error": {"message": "model not found\nsecond line"}}`);
+        auto e = collectException!Exception(parseReply(body));
+        assert(e !is null && e.msg.canFind("model not found"));
+        assert(!e.msg.canFind("second line"));
     }
 
     @("parseReply reads content and tool calls")

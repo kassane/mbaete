@@ -187,7 +187,7 @@ private string reflectionRow(const(string) src, const(string) shade, const bool 
 string header(const(string) model, const size_t windowTokens, const bool color)
 {
     return paint(ansiDim, format("mbaete \u00b7 %s \u00b7 %s tok window \u00b7 Ctrl-C interrupts \u00b7 Ctrl-D to quit",
-            model, windowTokens), color);
+            stripControls(model), windowTokens), color);
 }
 
 /// The prompt shown before reading input.
@@ -200,7 +200,7 @@ string prompt(const bool color)
 /// cannot echo it back: the marker the user saw, then the line itself.
 string promptEcho(const(string) text, const bool color)
 {
-    return prompt(color) ~ paint(ansiBold ~ ansiCyan, text, color);
+    return prompt(color) ~ paint(ansiBold ~ ansiCyan, stripControls(text), color);
 }
 
 /// Model text behind a left bar, one bar per line.
@@ -208,7 +208,7 @@ string answerBlock(const(string) text, const bool color)
 {
     const bar = "  " ~ paint(ansiDim ~ ansiCyan, answerBar, color);
     string[] rows;
-    foreach (const line; text.splitLines)
+    foreach (const line; stripControls(text).splitLines)
         rows ~= line.length ? bar ~ " " ~ line : bar;
     return rows.join("\n");
 }
@@ -216,10 +216,10 @@ string answerBlock(const(string) text, const bool color)
 /// A tool call about to run: mark and name, arguments clipped below.
 string callBlock(const(string) name, const(string) args, const bool color)
 {
-    string line = "  " ~ paint(ansiMagenta, toolCallMark ~ " " ~ name, color);
+    string line = "  " ~ paint(ansiMagenta, toolCallMark ~ " " ~ stripControls(name), color);
     if (args.length)
         line ~= "\n" ~ subIndent ~ paint(ansiDim,
-            clip(firstLine(args), toolArgsChars), color);
+            clip(firstLine(stripControls(args)), toolArgsChars), color);
     return line;
 }
 
@@ -228,8 +228,8 @@ string resultBlock(const(string) name, const Duration elapsed,
     const(string) result, const bool color)
 {
     const seconds = elapsed.total!"msecs" / cast(double) millisPerSecond;
-    string text = "  " ~ toolOkMark ~ " " ~ name ~ format(" %.1fs", seconds);
-    const preview = firstLine(result);
+    string text = "  " ~ toolOkMark ~ " " ~ stripControls(name) ~ format(" %.1fs", seconds);
+    const preview = firstLine(stripControls(result));
     if (preview.length)
         text ~= "\n" ~ subIndent ~ clip(preview, resultPreviewChars);
     return paint(ansiDim, text, color);
@@ -429,6 +429,18 @@ version (unittest)
         assert(interruptedLine(true).canFind("\033[2m"));
         assert(header("m", 100, false).canFind("Ctrl-C interrupts"));
         assert(header("m", 100, false).canFind("Ctrl-D to quit"));
+    }
+
+    @("foreign text is inert wherever it is rendered")
+    unittest
+    {
+        const injected = "\x1b[2Kboom\x07";
+        assert(!answerBlock(injected, false).canFind("\x1b[2K"));
+        assert(!callBlock("read_file", injected, false).canFind("\x1b[2K"));
+        assert(!resultBlock("read_file", 0.msecs, injected, false).canFind("\x1b[2K"));
+        assert(!header(injected, 100, false).canFind("\x1b[2K"));
+        assert(!promptEcho(injected, false).canFind("\x1b[2K"));
+        assert(answerBlock(injected, false).canFind("boom"));
     }
 
     @("failures are red and bold")

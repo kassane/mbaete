@@ -15,6 +15,7 @@ import mir.algebraic : optionalMatch;
 import openai : ChatMessage, ChatMessageFunctionCall, ChatMessageToolCall;
 
 import mbaete.config : homeEnv, runtimeDirName;
+import mbaete.sanitize : stripControls;
 import mbaete.tools : FilesMode, historyRelPath;
 
 /++
@@ -40,21 +41,28 @@ enum historyEntryHeader = "---\n\n**";
 /++
 Append a timestamped Q&A entry. Empty answers are skipped; when the file
 would exceed the cap the oldest entries go first (the whole file clears
-when even one entry cannot fit).
+when even one entry cannot fit). A transcript that will not write is
+reported on stderr and skipped: the answer the run already produced
+stands on its own.
 +/
 void appendHistory(const(string) baseDir, const(string) question, const(string) answer)
 {
     if (!answer.strip.length)
         return;
-    auto path = buildPath(baseDir, runtimeDirName, historyRelPath);
-    mkdirRecurse(dirName(path));
-    auto entry = historyEntryHeader ~ historyStamp() ~ "** - *"
-        ~ preview(question, historyQuestionChars) ~ "*\n\n" ~ answer ~ "\n\n";
-    if (exists(path) && getSize(path) + entry.length > maxHistoryBytes)
-        trimHistoryFile(path, maxHistoryBytes > entry.length
-                ? maxHistoryBytes - entry.length : 0);
-    auto f = File(path, "a");
-    f.write(entry);
+    try
+    {
+        auto path = buildPath(baseDir, runtimeDirName, historyRelPath);
+        mkdirRecurse(dirName(path));
+        auto entry = historyEntryHeader ~ historyStamp() ~ "** - *"
+            ~ preview(question, historyQuestionChars) ~ "*\n\n" ~ answer ~ "\n\n";
+        if (exists(path) && getSize(path) + entry.length > maxHistoryBytes)
+            trimHistoryFile(path, maxHistoryBytes > entry.length
+                    ? maxHistoryBytes - entry.length : 0);
+        auto f = File(path, "a");
+        f.write(entry);
+    }
+    catch (Exception e)
+        stderr.writeln("warning: history not written: ", stripControls(e.msg));
 }
 
 /// Local wall clock as `YYYY-MM-DD HH:MM:SS`, the transcript's stamp.
@@ -93,10 +101,12 @@ escapes or the write fails.
 +/
 bool writeContinue(const(string) baseDir, const(ChatMessage)[] messages)
 {
-    auto path = buildPath(baseDir, runtimeDirName, continueRelPath);
-    mkdirRecurse(dirName(path));
     try
+    {
+        auto path = buildPath(baseDir, runtimeDirName, continueRelPath);
+        mkdirRecurse(dirName(path));
         write(path, buildContinue(messages));
+    }
     catch (Exception)
         return false;
     return true;
@@ -717,6 +727,18 @@ version (unittest)
         appendHistory(dir, longQ, "a2");
         auto text2 = readText(buildPath(dir, runtimeDirName, historyRelPath));
         assert(text2.canFind("...*") && text2.canFind("a2"));
+    }
+
+    @("history and continue are best-effort: an unwritable runtime dir is reported")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit)
+            removeScratch(dir);
+        // .mbaete exists as a file, so the runtime dir cannot be made.
+        write(buildPath(dir, runtimeDirName), "not a directory");
+        appendHistory(dir, "q", "a"); // warns on stderr, never throws
+        assert(!writeContinue(dir, [userChatMessage("task")]));
     }
 
     @("history trims oldest entries at the cap")

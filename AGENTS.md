@@ -59,6 +59,11 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.
 - No magic strings or numbers: named constants for env vars (`MBAETE_ENCRYPT_KEY` when secrets land), tool names, cache paths.
 - Doc comments: terse `///`; multiline blocks use `/++ ... ++/` (DDoc).
+- Terminal display: text from files, the model, or config passes
+  `stripControls` before printing (`ui.d` formatters and every `error:`
+  line go through it); text the runtime generates itself need not.
+  Session writes (transcript, resume file) are best-effort — a failure
+  warns on stderr and never takes down a run that already has its answer.
 - Structs by value for data; classes only where polymorphism/identity needs reference semantics (GC default, or malloc/free when nogc).
 - Tests: inline `unittest` blocks with `@("name")`; run via `dub test`.
 - Verify writes landed: after an edit/write tool result, check `stat -c '%y'` + grep; if the file is unchanged, redo it via a shell python heredoc.

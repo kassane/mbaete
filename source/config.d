@@ -234,7 +234,10 @@ private TOMLValue[string] parseIfExists(scope const(string) path)
 {
     if (!exists(path))
         return null;
-    return parseTOML(readText(path.idup)).table;
+    try
+        return parseTOML(readText(path.idup)).table;
+    catch (TOMLException e)
+        throw new Exception(format("%s: invalid TOML: %s", path, e.msg));
 }
 
 private string textValue(scope const(string) key, ref const TOMLValue value)
@@ -408,6 +411,25 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
         write(buildPath(tmp, "xdg", "mbaete", configFileName), "model = 42\n");
         assertThrown!(Exception)(loadConfig(tmp));
+    }
+
+    @("a config that does not parse names the file")
+    unittest
+    {
+        import std.algorithm.searching : canFind;
+        import std.exception : collectException;
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName), "model =\n");
+        const e = collectException!(Exception)(loadConfig(tmp));
+        assert(e !is null && e.msg.canFind(configFileName));
     }
 
     @("project mcp_servers need --mcp-project and win by name")

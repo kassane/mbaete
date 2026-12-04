@@ -17,6 +17,17 @@ Added:
 
 Changed:
 
+- Error handling around the edges: a session transcript or resume file
+  that will not write is reported on stderr instead of taking down a run
+  that already has its answer; a config file that does not parse names
+  itself; a provider that answers 200 with an error object reports that
+  error's first line instead of a missing-choices key; CLI and
+  instruction failures print through the same red error block as every
+  other failure.
+- Text from files, the model, or config is stripped of terminal control
+  characters before display, so foreign output cannot rewrite the
+  terminal. Task mode keeps raw bytes when piped.
+
 - Stricter integer arguments: `offset`, `limit` and `tail_lines` reject
   fractional floats (2.5 is an error, not a silent 2) and counts past
   `long.max` clamp instead of wrapping negative. `read_file` reports a

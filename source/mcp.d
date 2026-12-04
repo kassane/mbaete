@@ -1838,13 +1838,14 @@ class McpClient
                     stderr.writeln(format(
                             "mcp %s skipped: tool name collision after sanitization, "
                             ~ "skipping all its tools:\n%s",
-                            cfg.name, collisions.join("\n")));
+                            stripControls(cfg.name), stripControls(collisions.join("\n"))));
                     continue;
                 }
                 foreach (t; candidates)
                     addTool(t);
                 conns[cfg.name] = conn;
-                stderr.writeln(format("mcp %s: %s tool(s)", cfg.name, candidates.length));
+                stderr.writeln(format("mcp %s: %s tool(s)", stripControls(cfg.name),
+                    candidates.length));
             }
             catch (Exception e)
             {

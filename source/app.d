@@ -22,7 +22,7 @@ import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.provider;
-import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
+import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
@@ -57,7 +57,7 @@ int main(string[] args)
         opts = parseCli(args);
     catch (CliError e)
     {
-        stderr.writeln("error: ", e.msg);
+        stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
         stderr.writeln("run 'mbaete --help' for usage");
         return 1;
     }
@@ -180,12 +180,12 @@ int main(string[] args)
         {
             const set = loadInstructions(ctx.baseDir, cfg.configDir, getcwd());
             foreach (msg; set.skipped)
-                stderr.writeln("instruction file not loaded: ", msg);
+                stderr.writeln("instruction file not loaded: ", stripControls(msg));
             instructions = set.text;
         }
         catch (InstructionLoadError e)
         {
-            stderr.writeln("error: ", e.msg);
+            stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
             return 1;
         }
     }
@@ -326,7 +326,8 @@ private int runTask(const(string) task, ref Provider provider,
         return 1;
     }
     appendHistory(ctx.baseDir, task, answer);
-    writeln(answer);
+    // A terminal gets inert text, a pipe gets the bytes as produced.
+    writeln(isTerminal(stdout) ? stripControls(answer) : answer);
     return 0;
 }
 
