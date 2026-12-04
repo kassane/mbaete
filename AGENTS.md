@@ -52,7 +52,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - Deferred: `a2a_*`, `acp_server`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
 - `mcp_client` -> `source/mcp.d` (stdio and streamable-HTTP transports done: config gate, handshake, namespaced calls, `.mbaete/mcp.json` + `--mcp-config`, spill-to-file, roots, schema flattening; `sse` declared but skipped at connect)
 - `skills.py` (SKILL.md progressive disclosure) -> `source/skills.d`: discovery precedence, system-prompt catalog, `use_skill`, `$name` mentions, `--no-skills`/`--skills-dir` done; `skills_cli.py` installer and metaskills deferred
-- Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), the file tracker (read-before-write guard), trash fcntl locks (single-threaded REPL for now)
+- `tracker.py` (read-before-write guard) -> `source/tracker.d`: `FileAccessTracker` records reads/writes and refuses an overwrite of an unread file, wired into read_file/write_file/edit_file/delete_file with `--no-read-guard`/`no_read_guard`; the batch-read staging path waits on `read_multiple_files`
+- Deferred tools: read_multiple_files, outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), trash fcntl locks (single-threaded REPL for now)
 
 ## Conventions
 - No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.

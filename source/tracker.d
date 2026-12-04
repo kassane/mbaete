@@ -1,0 +1,54 @@
+module mbaete.tracker;
+
+/++
+File access tracker behind the read-before-write guard: an existing file
+may be replaced only after the model has read it or written it itself,
+so a blind overwrite of unread content is refused. Creating a file that
+is not there yet is always allowed. Keys are the resolved paths every
+tool already works with, so two spellings of one file compare equal.
++/
+enum writeBeforeReadError = "error: cannot write to an existing file that hasn't been "
+    ~ "read first. Use read_file to inspect the current contents before modifying.";
+
+class FileAccessTracker
+{
+    private bool[string] readFiles;
+    private bool[string] writtenFiles;
+
+    /// Remember that the model has seen this file's contents.
+    void recordRead(const(string) path)
+    {
+        readFiles[path] = true;
+    }
+
+    /// Remember that the model created or replaced this file itself.
+    void recordWrite(const(string) path)
+    {
+        writtenFiles[path] = true;
+    }
+
+    /// Refusal string when `path` may not be written, null when it may.
+    string checkWriteAllowed(const(string) path, bool exists) const
+    {
+        if (!exists)
+            return null;
+        if (path in readFiles || path in writtenFiles)
+            return null;
+        return writeBeforeReadError;
+    }
+}
+
+@("the guard refuses an unread existing file and allows the rest")
+unittest
+{
+    auto tracker = new FileAccessTracker;
+    assert(tracker.checkWriteAllowed("/w/a.txt", true) == writeBeforeReadError);
+    // A new file needs no read first.
+    assert(tracker.checkWriteAllowed("/w/new.txt", false) is null);
+    tracker.recordRead("/w/a.txt");
+    assert(tracker.checkWriteAllowed("/w/a.txt", true) is null);
+    // What the model wrote itself stays writable without a read.
+    tracker.recordWrite("/w/b.txt");
+    assert(tracker.checkWriteAllowed("/w/b.txt", true) is null);
+    assert(tracker.checkWriteAllowed("/w/c.txt", true) == writeBeforeReadError);
+}

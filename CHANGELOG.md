@@ -51,6 +51,13 @@ Added:
   skips all of it, and a project `mbaete.toml` cannot add skill
   directories.
 
+- Read-before-write guard (`source/tracker.d`): `write_file` and
+  `edit_file` refuse to replace an existing file the model has not read
+  first, and `read_file` records what it showed. A file the model wrote
+  or trashed itself stays writable, a new file needs no read, and a
+  directory listing counts for nothing. `--no-read-guard` or
+  `no_read_guard = true` turns the guard off.
+
 Changed:
 
 - Project `mbaete.toml` no longer supplies `base_url`, `api_key` or

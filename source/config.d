@@ -80,6 +80,8 @@ struct Config
     /// Extra skill directories from the global config; --skills-dir and
     /// the project file cannot add to it.
     string[] skillsDir;
+    /// Turn off the read-before-write guard; --no-read-guard too.
+    bool noReadGuard;
 }
 
 /++
@@ -146,6 +148,9 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 if (fromProject)
                     break; // filesystem grants stay on the command line
                 cfg.skillsDir = listValue(key, value);
+                break;
+            case "no_read_guard":
+                cfg.noReadGuard = boolValue(key, value);
                 break;
             case "temperature":
                 cfg.temperature = numValue(key, value);
@@ -526,9 +531,10 @@ version (unittest)
         write(buildPath(tmp, "xdg", "mbaete", configFileName),
             "skills_dir = [\"/a/skills\", \"/b/skills\"]\n");
         mkdirRecurse(buildPath(tmp, "proj"));
-        write(buildPath(tmp, "proj", projectConfigFileName), "no_skills = true\n");
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "no_skills = true\nno_read_guard = true\n");
         auto cfg = loadConfig(buildPath(tmp, "proj"));
-        assert(cfg.noSkills);
+        assert(cfg.noSkills && cfg.noReadGuard);
         assert(cfg.skillsDir == ["/a/skills", "/b/skills"]);
 
         const bare = loadConfig(tmp);

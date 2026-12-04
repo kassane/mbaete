@@ -23,6 +23,7 @@ import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
+import mbaete.tracker : FileAccessTracker;
 
 /++
 Tool implementations behind the agent loop: path resolution inside the
@@ -75,6 +76,8 @@ struct ToolContext
     McpClient mcp;
     /// Discovered skills behind use_skill; empty when discovery is off.
     SkillInfo[string] skills;
+    /// Read-before-write guard; null when --no-read-guard turns it off.
+    FileAccessTracker tracker;
 }
 
 /++
@@ -84,6 +87,16 @@ passes `const ToolContext` down while a call drives the client's buffers.
 private McpClient mcpClientOf(const(ToolContext) ctx) @trusted
 {
     return cast(McpClient) ctx.mcp;
+}
+
+/++
+The read-before-write tracker a context carries. Same confinement as
+`mcpClientOf`: the loop hands `const ToolContext` down while recording
+mutates the tracker's sets.
++/
+private FileAccessTracker trackerOf(const(ToolContext) ctx) @trusted
+{
+    return cast(FileAccessTracker) ctx.tracker;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -552,6 +565,11 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
         ++emittedLines;
     }
 
+    // Only a read that reached the model counts: an empty file counts, a
+    // window that produced no line does not.
+    if (ctx.tracker !is null && (emittedLines > 0 || lines.length == 0))
+        trackerOf(ctx).recordRead(resolved);
+
     auto remaining = cast(long) lines.length - (cast(long) start + cast(long) emittedLines);
     auto result = join(emitted, "\n");
     if (remaining > 0)
@@ -626,6 +644,13 @@ string writeFile(const(string) filePath, const(JSONValue) content, bool hasConte
                 ~ "under any circumstances",
             baseName(resolved));
 
+    if (ctx.tracker !is null)
+    {
+        auto refusal = trackerOf(ctx).checkWriteAllowed(resolved, exists(resolved));
+        if (refusal.length)
+            return refusal;
+    }
+
     if (moveFrom.length)
     {
         string moveResolved;
@@ -659,6 +684,8 @@ string writeFile(const(string) filePath, const(JSONValue) content, bool hasConte
 
         mkdirRecurse(dirName(resolved));
         movePath(moveOriginal, resolved);
+        if (ctx.tracker !is null)
+            trackerOf(ctx).recordWrite(resolved);
         auto movedChecksum = computeChecksum(resolved);
         if (movedChecksum.length)
             return format("Moved %s -> %s\n[checksum=%s]", moveFrom, filePath, movedChecksum);
@@ -672,6 +699,8 @@ string writeFile(const(string) filePath, const(JSONValue) content, bool hasConte
     else
         text = toJSON(content, true);
     write(resolved, text);
+    if (ctx.tracker !is null)
+        trackerOf(ctx).recordWrite(resolved);
     return format("Wrote %s bytes to %s\n[checksum=%s]",
         text.length, filePath, checksumOf(cast(const(ubyte)[]) text));
 }
@@ -729,6 +758,13 @@ string editFile(const(string) filePath, const(string) oldString,
             baseName(resolved));
     if (!exists(resolved))
         return format("error: file does not exist: %s", filePath);
+
+    if (ctx.tracker !is null)
+    {
+        auto refusal = trackerOf(ctx).checkWriteAllowed(resolved, true);
+        if (refusal.length)
+            return refusal;
+    }
 
     auto guard = verifyChecksum(resolved, checksum, filePath, "edit_file");
     if (guard.length)
@@ -927,6 +963,9 @@ string deleteFile(const(string) filePath, const(ToolContext) ctx,
     auto trashDir = buildPath(trashRoot, trashId);
     mkdirRecurse(trashDir);
     movePath(original, buildPath(trashDir, baseName(original)));
+    // A symlink records nothing: that would hand write authority to its target.
+    if (ctx.tracker !is null && !isSymlinkSafe(original))
+        trackerOf(ctx).recordWrite(resolved);
 
     cleanupTrash(ctx.baseDir, trashId);
 
@@ -2203,6 +2242,57 @@ version (unittest)
         JSONValue d;
         d["file_path"] = JSONValue("sub");
         assert(dispatch("delete_file", d, ctx).canFind("is a directory"));
+    }
+
+    @("the read-before-write guard holds until the file is read")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        ctx.tracker = new FileAccessTracker;
+        write(buildPath(dir, "note.txt"), "original\n");
+
+        JSONValue w;
+        w["file_path"] = JSONValue("note.txt");
+        w["content"] = JSONValue("clobbered");
+        assert(dispatch("write_file", w, ctx).canFind("hasn't been read first"));
+        assert(readText(buildPath(dir, "note.txt")) == "original\n");
+
+        JSONValue e;
+        e["file_path"] = JSONValue("note.txt");
+        e["old_string"] = JSONValue("original");
+        e["new_string"] = JSONValue("changed");
+        assert(dispatch("edit_file", e, ctx).canFind("hasn't been read first"));
+
+        JSONValue r;
+        r["file_path"] = JSONValue("note.txt");
+        assert(dispatch("read_file", r, ctx).canFind("original"));
+        assert(dispatch("edit_file", e, ctx).canFind("Edited note.txt"));
+        assert(readText(buildPath(dir, "note.txt")) == "changed\n");
+
+        // A file the model wrote itself, and a brand new one, need no read.
+        JSONValue n;
+        n["file_path"] = JSONValue("fresh.txt");
+        n["content"] = JSONValue("new");
+        assert(dispatch("write_file", n, ctx).canFind("Wrote 3 bytes to fresh.txt"));
+        n["content"] = JSONValue("again");
+        assert(dispatch("write_file", n, ctx).canFind("Wrote 5 bytes to fresh.txt"));
+
+        // delete_file records the write, so recreating the path is allowed.
+        JSONValue d;
+        d["file_path"] = JSONValue("fresh.txt");
+        assert(dispatch("delete_file", d, ctx).canFind("Trashed fresh.txt"));
+        n["content"] = JSONValue("back");
+        assert(dispatch("write_file", n, ctx).canFind("Wrote 4 bytes to fresh.txt"));
+
+        // A disabled tracker guards nothing.
+        auto off = ToolContext(dir);
+        write(buildPath(dir, "other.txt"), "x");
+        JSONValue o;
+        o["file_path"] = JSONValue("other.txt");
+        o["content"] = JSONValue("y");
+        assert(dispatch("write_file", o, off).canFind("Wrote 1 bytes to other.txt"));
     }
 
     @("list_files matches globs and rejects unsafe patterns")

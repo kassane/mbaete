@@ -52,6 +52,8 @@ struct CliOptions
     bool noSkills;
     /// Extra skill directories, scanned before the config ones.
     string[] skillsDirs;
+    /// Turn off the read-before-write guard on existing files.
+    bool noReadGuard;
     /// Report the version and exit.
     bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
@@ -95,6 +97,8 @@ CliOptions parseCli(string[] args)
                 ~ ".mbaete/mcp.json lookup)", &opts.mcpConfig,
             "no-skills", "skip skill discovery and the use_skill tool", &opts.noSkills,
             "skills-dir", "extra skills directory (repeatable)", &opts.skillsDirs,
+            "no-read-guard", "allow overwriting files that were never read",
+            &opts.noReadGuard,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -181,6 +185,7 @@ Agent:
                           .mbaete/mcp.json lookup)
   --no-skills             skip skill discovery and the use_skill tool
   --skills-dir DIR        extra skills directory (repeatable)
+  --no-read-guard         allow overwriting files that were never read
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -213,6 +218,7 @@ version (unittest)
         assert(o.maxOutputLines == defaultMaxReadLines);
         assert(o.addDirs.length == 0 && o.addDirRo.length == 0);
         assert(!o.noSkills && o.skillsDirs.length == 0);
+        assert(!o.noReadGuard);
         assert(o.positional.length == 0);
         assert(!o.sanitizeThinking);
         assert(!o.noCache);
@@ -286,6 +292,14 @@ version (unittest)
         const o = parseCli(["m", "--skills-dir", "/a", "--skills-dir", "/b"]);
         assert(o.skillsDirs == ["/a", "/b"]);
         assert(helpText.canFind("--no-skills") && helpText.canFind("--skills-dir DIR"));
+    }
+
+    @("cli maps the read guard flag")
+    unittest
+    {
+        assert(parseCli(["m", "--no-read-guard"]).noReadGuard);
+        assert(!parseCli(["m"]).noReadGuard);
+        assert(helpText.canFind("--no-read-guard"));
     }
 
     @("cli maps the mcp flags")

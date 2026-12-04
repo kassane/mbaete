@@ -21,6 +21,9 @@ See the repo, do the work, report what is true. Very much indeed.
 - Sandboxed file tools: read, write, edit, delete, list, grep. Edits are
   checksum-guarded, deleted files go to a trash instead of vanishing, and
   every result is size-capped.
+- A read-before-write guard. Overwriting an existing file is refused
+  until `read_file` has shown it, so unread content is never clobbered
+  blind. `--no-read-guard` opts out.
 - Session persistence. Answers append to `.mbaete/HISTORY.md`; a run that
   stops short writes `.mbaete/continue.md`, and the next start resumes
   from it.

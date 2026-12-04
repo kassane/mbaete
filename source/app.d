@@ -26,6 +26,7 @@ import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
+import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ToolContext, dispatch, expandTilde, realPathOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
@@ -108,6 +109,11 @@ int main(string[] args)
     }
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
+
+    // One tracker per session: the guard remembers what this run has read,
+    // and either no_read_guard flag switches it off entirely.
+    if (!opts.noReadGuard && !cfg.noReadGuard)
+        ctx.tracker = new FileAccessTracker;
 
     // Skills load once: the catalog rides in the prompt and the tool
     // list, and every skill outside the project joins the read roots so
