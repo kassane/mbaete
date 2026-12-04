@@ -1,5 +1,6 @@
 module mbaete.app;
 
+import std.algorithm : canFind;
 import std.format : format;
 import std.json : JSONValue, parseJSON;
 import std.process : environment;
@@ -22,6 +23,7 @@ import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripLeakedHeads;
+import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
 import mbaete.tools : FilesMode, ToolContext, dispatch, expandTilde, realPathOf,
@@ -95,7 +97,6 @@ int main(string[] args)
     // always runs inside runTurns.
     const cleanThinking = pickSanitize(opts.sanitizeThinking, cfg.sanitizeThinking);
     const contextBudget = budgetFor(cfg.contextWindow);
-    auto schemas = toolSchemas(opts.maxOutputLines);
     auto ctx = ToolContext(findProjectRoot(getcwd()), opts.filesMode);
     ctx.maxOutputBytes = cast(size_t) opts.maxOutputKb * 1024;
     ctx.maxReadLines = opts.maxOutputLines;
@@ -107,6 +108,23 @@ int main(string[] args)
     }
     foreach (dir; opts.addDirRo)
         ctx.extraReadRoots ~= realPathOf(expandTilde(dir));
+
+    // Skills load once: the catalog rides in the prompt and the tool
+    // list, and every skill outside the project joins the read roots so
+    // its body is readable without widening the write roots.
+    SkillInfo[string] skills;
+    if (!opts.noSkills && !cfg.noSkills)
+    {
+        string[] extraDirs;
+        foreach (dir; opts.skillsDirs ~ cfg.skillsDir)
+            extraDirs ~= realPathOf(expandTilde(dir));
+        skills = discoverSkills(ctx.baseDir, extraDirs);
+        foreach (skill; skills)
+            if (!skill.isLocal && !ctx.extraReadRoots.canFind(skill.path))
+                ctx.extraReadRoots ~= skill.path;
+        ctx.skills = skills;
+    }
+    auto schemas = toolSchemas(opts.maxOutputLines, skills);
 
     // Stale spill files from earlier runs go before this one starts and
     // once more on the way out, the reference's startup/exit sweep.
@@ -167,7 +185,8 @@ int main(string[] args)
     }
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
-    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode, instructions);
+    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode,
+        instructions, formatSkillCatalog(skills));
     ChatMessage[] messages = [systemChatMessage(systemText)];
 
     if (task !is null)
@@ -321,6 +340,9 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     JSONValue schemas, const ToolContext ctx, uint maxTurns,
     size_t contextBudget, TurnView view)
 {
+    // A $skill-name in the newest user message activates its skills as a
+    // synthetic tool-call turn before the model sees the request.
+    injectSkillMentions(messages, ctx.skills);
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {

@@ -22,6 +22,7 @@ import std.utf : validate;
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.mcp : McpClient, mcpToolPrefix;
+import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
 
 /++
 Tool implementations behind the agent loop: path resolution inside the
@@ -72,6 +73,8 @@ struct ToolContext
     long maxReadLines = defaultMaxReadLines;
     /// Connected MCP client, or null when none is configured.
     McpClient mcp;
+    /// Discovered skills behind use_skill; empty when discovery is off.
+    SkillInfo[string] skills;
 }
 
 /++
@@ -1545,11 +1548,20 @@ private string exTypeName(const(Exception) e)
 /// Sentinel: omit default/minimum from an integer property.
 enum noBound = long.min;
 
-private JSONValue strProp(const(string) description)
+private JSONValue strProp(const(string) description, const(string)[] allowed = null)
 {
     JSONValue v;
     v["type"] = "string";
     v["description"] = description;
+    if (allowed.length)
+    {
+        JSONValue[] items;
+        foreach (item; allowed)
+            items ~= JSONValue(item);
+        JSONValue list;
+        list.array = items;
+        v["enum"] = list;
+    }
     return v;
 }
 
@@ -1610,8 +1622,11 @@ Function schemas for the advertised tools, in the shape every
 OpenAI-compatible endpoint accepts. The loop attaches the result to its
 request as `"tools": toolSchemas()`. `readLimit` mirrors the
 configured read_file default so the advertised schema matches the cap.
+`use_skill` joins the list only when a catalog was discovered, so a
+run without skills never advertises a tool it cannot serve.
 +/
-JSONValue toolSchemas(long readLimit = defaultMaxReadLines)
+JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
+    const(SkillInfo[string]) catalog = null)
 {
     JSONValue[] list;
     list ~= functionTool("read_file",
@@ -1674,9 +1689,33 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines)
             "context_lines": intProp(
                 "Surrounding lines to show before and after each match.", 0, 0),
         ], ["pattern"]));
+    if (catalog !is null && catalog.length)
+        list ~= useSkillTool(catalog);
     JSONValue result;
     result.array = list;
     return result;
+}
+
+/++
+The use_skill schema: the name enum is always set (the machine-readable
+constraint), and the description names the skills when that list stays
+short enough to read, else points at the enum.
++/
+private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
+{
+    auto names = skillNames(catalog);
+    const joined = join(names, ", ");
+    string description;
+    if (joined.length <= 200)
+        description = "Activate a skill to get detailed instructions. "
+            ~ "Available skills: " ~ joined ~ ". "
+            ~ "Use this instead of searching for SKILL.md files.";
+    else
+        description = "Activate a skill to get detailed instructions. "
+            ~ format("%s skills available (see enum). ", names.length)
+            ~ "Use this instead of searching for SKILL.md files.";
+    return functionTool(useSkillToolName, description,
+        params(["name": strProp("The skill name to activate.", names)], ["name"]));
 }
 
 // ---------- dispatch ----------
@@ -1866,6 +1905,12 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
                 return err;
         return grep(pattern, path, ctx, include, caseInsensitive, contextLines);
 
+    case useSkillToolName:
+        string skillName;
+        if (auto err = requireStr(args, name, "name", skillName))
+            return err;
+        return activateSkill(skillName, ctx.skills);
+
     default:
         return unknownTool(name);
     }
@@ -1875,7 +1920,8 @@ version (unittest)
 {
     import std.uuid : randomUUID;
 
-    import std.algorithm : canFind;
+    import std.algorithm : canFind, map;
+    import std.array : array;
     import std.file : tempDir;
     import std.json : parseJSON;
 
@@ -1928,6 +1974,70 @@ version (unittest)
         }
         foreach (n; availableTools)
             assert(names.canFind(n));
+    }
+
+    @("use_skill appears only with a catalog and names the skills")
+    unittest
+    {
+        auto base = parseJSON(toolSchemas().toJSON());
+        foreach (tool; base.array)
+            assert(tool["function"]["name"].str != "use_skill");
+
+        SkillInfo[string] catalog;
+        catalog["ship"] = SkillInfo("ship", "Ship it", "/s/ship", false);
+        catalog["audit"] = SkillInfo("audit", "Check it", "/s/audit", false);
+        auto withSkills = parseJSON(toolSchemas(defaultMaxReadLines, catalog).toJSON());
+        assert(withSkills.array.length == base.array.length + 1);
+        JSONValue skillTool;
+        foreach (tool; withSkills.array)
+            if (tool["function"]["name"].str == "use_skill")
+                skillTool = tool;
+        assert(skillTool.type == JSONType.object);
+        auto fn = skillTool["function"];
+        assert(fn["description"].str.canFind("Available skills: audit, ship"));
+        auto nameProp = fn["parameters"]["properties"]["name"];
+        assert(nameProp["enum"].array.map!(v => v.str).array == ["audit", "ship"]);
+        assert(fn["parameters"]["required"].array[0].str == "name");
+
+        // A long catalog falls back to a count instead of a name list.
+        SkillInfo[string] many;
+        foreach (i; 0 .. 40)
+        {
+            const n = format("skill-%s-long-suffix", i);
+            many[n] = SkillInfo(n, "", "/s/" ~ n, false);
+        }
+        auto big = parseJSON(toolSchemas(defaultMaxReadLines, many).toJSON());
+        foreach (tool; big.array)
+            if (tool["function"]["name"].str == "use_skill")
+                assert(tool["function"]["description"].str.canFind("40 skills available"));
+    }
+
+    @("use_skill activates a catalog entry and refuses an unknown one")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        mkdirRecurse(buildPath(dir, "skills", "deploy"));
+        write(buildPath(dir, "skills", "deploy", "SKILL.md"),
+            "---\nname: deploy\ndescription: Ship it\n---\n\nShip it now.\n");
+        ctx.skills = ["deploy": SkillInfo("deploy", "Ship it",
+                buildPath(dir, "skills", "deploy"), true)];
+
+        JSONValue a;
+        a["name"] = JSONValue("deploy");
+        const hit = dispatch("use_skill", a, ctx);
+        assert(hit.canFind("[Skill: deploy activated]"));
+        assert(hit.canFind("Ship it now."));
+
+        JSONValue bad;
+        bad["name"] = JSONValue("nope");
+        assert(dispatch("use_skill", bad, ctx) == "error: unknown skill: 'nope'");
+        assert(dispatch("use_skill", jobj(), ctx)
+            == "error: tool 'use_skill' raised KeyError: 'name'");
+        // No skills at all: the tool is not advertised and dispatch says so.
+        auto empty = ToolContext(dir);
+        assert(dispatch("use_skill", a, empty) == "error: unknown skill: 'deploy'");
     }
 
     @("read_file numbers lines, paginates and appends a checksum")

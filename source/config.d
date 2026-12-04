@@ -75,6 +75,11 @@ struct Config
     bool noMcp;
     /// Flatten deeply nested MCP tool schemas for models that choke on them.
     bool flattenMcpSchemas = true;
+    /// Skip skill discovery and the use_skill tool; --no-skills too.
+    bool noSkills;
+    /// Extra skill directories from the global config; --skills-dir and
+    /// the project file cannot add to it.
+    string[] skillsDir;
 }
 
 /++
@@ -133,6 +138,14 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 break;
             case "sanitize_thinking":
                 cfg.sanitizeThinking = boolValue(key, value);
+                break;
+            case "no_skills":
+                cfg.noSkills = boolValue(key, value);
+                break;
+            case "skills_dir":
+                if (fromProject)
+                    break; // filesystem grants stay on the command line
+                cfg.skillsDir = listValue(key, value);
                 break;
             case "temperature":
                 cfg.temperature = numValue(key, value);
@@ -230,6 +243,16 @@ private bool boolValue(scope const(string) key, ref const TOMLValue value)
     enforce(value.type == TOML_TYPE.TRUE || value.type == TOML_TYPE.FALSE,
         format("%s: expected a boolean", key));
     return value.boolean;
+}
+
+/// Every string in an array of strings; one bad element names the key.
+private string[] listValue(scope const(string) key, ref const TOMLValue value)
+{
+    enforce(value.type == TOML_TYPE.ARRAY, format("%s: expected an array of strings", key));
+    string[] items;
+    foreach (item; value.array)
+        items ~= textValue(key, item);
+    return items;
 }
 
 private double numValue(scope const(string) key, ref const TOMLValue value)
@@ -486,6 +509,40 @@ version (unittest)
         // The MCP opt-in flag does not unlock these either.
         cfg = loadConfig(buildPath(tmp, "proj"), true);
         assert(cfg.baseUrl == "http://global:1/v1" && cfg.apiKey == "gk");
+    }
+
+    @("no_skills and skills_dir read from config")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "skills_dir = [\"/a/skills\", \"/b/skills\"]\n");
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName), "no_skills = true\n");
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.noSkills);
+        assert(cfg.skillsDir == ["/a/skills", "/b/skills"]);
+
+        const bare = loadConfig(tmp);
+        assert(!bare.noSkills); // the project key does not leak into a bare load
+        assert(bare.skillsDir == ["/a/skills", "/b/skills"]);
+        // A cloned repository cannot widen the read roots on its own.
+        mkdirRecurse(buildPath(tmp, "proj3"));
+        write(buildPath(tmp, "proj3", projectConfigFileName),
+            "skills_dir = [\"/etc\"]\n");
+        assert(loadConfig(buildPath(tmp, "proj3")).skillsDir == ["/a/skills", "/b/skills"]);
+        // A scalar where a list belongs is a config error, not a crash.
+        mkdirRecurse(buildPath(tmp, "proj2"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName), "skills_dir = \"/x\"\n");
+        assertThrown!(Exception)(loadConfig(buildPath(tmp, "proj2")));
     }
 
     @("no_mcp disables the client")

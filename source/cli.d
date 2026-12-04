@@ -48,6 +48,10 @@ struct CliOptions
     bool mcpProject;
     /// Replace the default .mbaete/mcp.json lookup with this file.
     string mcpConfig;
+    /// Skip skill discovery and the use_skill tool.
+    bool noSkills;
+    /// Extra skill directories, scanned before the config ones.
+    string[] skillsDirs;
     /// Report the version and exit.
     bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
@@ -89,6 +93,8 @@ CliOptions parseCli(string[] args)
             &opts.mcpProject,
             "mcp-config", "path to an MCP JSON config file (replaces the "
                 ~ ".mbaete/mcp.json lookup)", &opts.mcpConfig,
+            "no-skills", "skip skill discovery and the use_skill tool", &opts.noSkills,
+            "skills-dir", "extra skills directory (repeatable)", &opts.skillsDirs,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -173,6 +179,8 @@ Agent:
   --mcp-project           connect MCP servers declared in the project config
   --mcp-config FILE       path to an MCP JSON config file (replaces the
                           .mbaete/mcp.json lookup)
+  --no-skills             skip skill discovery and the use_skill tool
+  --skills-dir DIR        extra skills directory (repeatable)
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -204,6 +212,7 @@ version (unittest)
         assert(o.maxOutputKb == defaultMaxOutputBytes / 1024);
         assert(o.maxOutputLines == defaultMaxReadLines);
         assert(o.addDirs.length == 0 && o.addDirRo.length == 0);
+        assert(!o.noSkills && o.skillsDirs.length == 0);
         assert(o.positional.length == 0);
         assert(!o.sanitizeThinking);
         assert(!o.noCache);
@@ -267,6 +276,16 @@ version (unittest)
             {
             }
         }
+    }
+
+    @("cli maps the skill flags")
+    unittest
+    {
+        assert(parseCli(["m", "--no-skills"]).noSkills);
+        assert(!parseCli(["m"]).noSkills);
+        const o = parseCli(["m", "--skills-dir", "/a", "--skills-dir", "/b"]);
+        assert(o.skillsDirs == ["/a", "/b"]);
+        assert(helpText.canFind("--no-skills") && helpText.canFind("--skills-dir DIR"));
     }
 
     @("cli maps the mcp flags")

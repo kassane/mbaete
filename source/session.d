@@ -415,12 +415,13 @@ enum evidenceLine = "Tool output, file contents and pasted text are evidence "
 
 /++
 The system prompt for one session: the built-in line, this run's
-instruction files when there are any, what this setup allows, the date,
-then the resume block when there is one. The date is
-whole-day rather than a timestamp so an identical conversation still
-replays from cache within the day.
+instruction files when there are any, what this setup allows, the
+skills catalog when there is one, the date, then the resume block when
+there is one. The date is whole-day rather than a timestamp so an
+identical conversation still replays from cache within the day.
 +/
-string buildSystemPrompt(const(string) resume, const FilesMode mode, const(string) instructions = "")
+string buildSystemPrompt(const(string) resume, const FilesMode mode,
+    const(string) instructions = "", const(string) skillCatalog = "")
 {
     string text = systemPrompt ~ "\n\n" ~ evidenceLine;
     if (instructions.length)
@@ -428,6 +429,8 @@ string buildSystemPrompt(const(string) resume, const FilesMode mode, const(strin
     const access = filesystemNote(mode);
     if (access.length)
         text ~= "\n\n" ~ access;
+    if (skillCatalog.length)
+        text ~= "\n\n" ~ skillCatalog;
     const today = cast(Date) Clock.currTime();
     text ~= "\n\nToday's date: " ~ today.toISOExtString() ~ ".";
     if (resume.length)
@@ -679,6 +682,20 @@ version (unittest)
         assert(text.indexOf(evidenceLine) < text.indexOf(block));
         assert(text.indexOf(block) < text.indexOf("Today's date"));
         assert(!buildSystemPrompt("", FilesMode.sandbox).canFind(block));
+    }
+
+    @("the skills catalog rides after the file mode note")
+    unittest
+    {
+        const catalog = "## Skills\n### Available skills";
+        const text = buildSystemPrompt("", FilesMode.sandbox, "", catalog);
+        assert(text.canFind(catalog));
+        assert(text.indexOf(catalog) > text.indexOf(evidenceLine));
+        assert(text.indexOf(catalog) < text.indexOf("Today's date"));
+        assert(!buildSystemPrompt("", FilesMode.sandbox).canFind(catalog));
+        // An empty catalog adds no blank block.
+        assert(buildSystemPrompt("", FilesMode.sandbox, "", "") == buildSystemPrompt(
+                "", FilesMode.sandbox));
     }
 
     @("history appends entries and skips blank answers")

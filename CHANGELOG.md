@@ -36,6 +36,21 @@ Added:
 - Workspace roots reach MCP servers that ask for `roots/list`
   (`workspaceRoots` in `source/mcp.d`).
 
+- Skills (`source/skills.d`): a directory tree of `SKILL.md` packages
+  is discovered in precedence order — the project's `.mbaete/skills/`,
+  then `.agents/skills/`, then each `--skills-dir`, then the global
+  `config.toml` `skills_dir` and `~/.agents/skills` — first name wins.
+  The set becomes a `## Skills` block in the system prompt and a
+  `use_skill` tool whose `name` enum lists it. Activating one returns
+  its body (HTML comments stripped, cut at 20000 characters), the skill
+  directory, and the supporting files that ship with it. A
+  `$skill-name` in the newest user message activates those skills as a
+  synthetic tool call before the request goes out. A skill outside the
+  project joins the read roots only, so its body is readable without
+  widening what can be written. `--no-skills` or `no_skills = true`
+  skips all of it, and a project `mbaete.toml` cannot add skill
+  directories.
+
 Changed:
 
 - Project `mbaete.toml` no longer supplies `base_url`, `api_key` or

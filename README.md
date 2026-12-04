@@ -50,6 +50,13 @@ See the repo, do the work, report what is true. Very much indeed.
   (`--mcp-config FILE` replaces that lookup). Project servers load only
   with `--mcp-project` (a cloned repo runs nothing by default), and
   `--no-mcp` turns the whole lot off.
+- Skills. A tree of `SKILL.md` packages under `.mbaete/skills/` or
+  `.agents/skills/`, each `--skills-dir`, then the global config and
+  `~/.agents/skills` is listed in the system prompt as a catalog with a
+  `use_skill` tool; activating one loads its instructions and names the
+  files that ship with it. Saying `$skill-name` in a message activates
+  it before the model answers. Skills outside the project join the read
+  roots only. `--no-skills` skips it.
 - A response cache. An identical conversation answers from
   `.mbaete/cache.db` instead of the network; `--no-cache` bypasses it.
 - Instruction files. A run picks up `CLAUDE.md` and the `AGENTS.md`
@@ -72,7 +79,7 @@ See the repo, do the work, report what is true. Very much indeed.
 ## Not yet
 
 a2a/acp servers, audit, secret encryption, command execution in a
-sandbox.
+sandbox, skill metaprograms and the skills installer.
 
 ## Build
 
