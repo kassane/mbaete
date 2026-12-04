@@ -13,7 +13,7 @@ enum defaultMaxTurns = 200;
 /// Product name and version; keep versionString in step with dub.json
 /// at every release.
 enum productName = "mbaete";
-enum versionString = "0.3.1";
+enum versionString = "0.4.0";
 
 /// Bad command line: main prints the message and exits 1.
 class CliError : Exception
