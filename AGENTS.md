@@ -6,14 +6,14 @@ sources, docs or comments). Core-loop parity first: agent loop, provider client,
 ## Reference (read-only)
 - The reference implementation is a gitignored clone under `vendor/`: never edit it,
   never run its Makefile or pytest as project commands.
-- Behavior is defined by the clone's `docs.md/` (30 files), its `ChangeLog.md`, and
+- Behavior is defined by the clone's `docs.md/` (29 files), its `ChangeLog.md`, and
   `agent.py` (15.7k LOC, the loop).
-- Runtime state lives in `.mbaete/` (cache.db SQLite, continue.md, repl_history): gitignored, not source.
+- Runtime state lives in `.mbaete/` (cache.db SQLite, HISTORY.md, continue.md): gitignored, not source.
 
 ## Toolchain
 - LDC only here: `ldc2 1.43.0` (DMD frontend 2.113.0, LLVM 22.1.8) with `ldmd2`/`rdmd`, and `dub 1.42.0`, at `~/.dlang/ldc2-1.43.0/ldc2-1.43.0-linux-x86_64/bin`. dmd and gdc are not installed.
 - `ldc2 -of=` does not expand `~`; it silently writes a literal path. Always pass absolute output paths.
-- dub.json already pins `--preview=safer --preview=dip1000 --preview=rvaluerefparam` for ldc; build output lands in `build/mbaete`.
+- dub.json already pins seven `--preview=` flags for ldc (`safer`, `dip1000`, `rvaluerefparam`, `in`, `fieldwise`, `systemVariables`, `fixImmutableConv`); build output lands in `build/mbaete`.
 
 ## Commands (verified on this machine)
 - `dub build`, `dub build -b release-nobounds`
@@ -32,7 +32,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - openai-d caveat (verified): its response deserialization is strict (mir-ion requires `usage.prompt_tokens_details.audio_tokens`), so llama-swap replies fail `chatCompletion`. Keep its `ChatMessage`/`chatCompletionRequest` structs but POST directly with `std.net.curl` (`HTTP()`: a bare `HTTP http;` has a null handle; `post(url, body, http)`; `HTTP.Method.post` nested; `addRequestHeader`) and parse `choices[0].message.content` with `std.json`. Serialize requests with `mir.ser.json.serializeJson` (mir-core 1.7.4 has no `mir.json`). Default model `qwen3.6-35b-a3b` over `OPENAI_API_BASE=http://127.0.0.1:8080/v1`; llama-swap lists `bonsai-2-27b` first but its server fails to start.
 
 ## Port map
-- `agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; context assembly TBD in `source/agent.d` when prompt/state land)
+- `agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; system prompt in `source/session.d`, request fitting in `source/context.d`)
 - `tool_call_repair.py` storm breaker -> `source/loopguard.d` (`LoopGuard`: window 6, third identical call suppressed, canonical args, mutating tools evict read-only entries; one guard per user request)
 - assistant content sanitizer (`_sanitize_assistant_content` + leaked-head strips) -> `source/sanitize.d` (light head pass always on; full pass behind `--sanitize-thinking` / `sanitize_thinking`)
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
@@ -48,7 +48,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
   face value (no body read); Layer-1/2 summarization NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
-- `tokens.py` (tiktoken) -> no D port; vendor cl100k data or reuse the fallback heuristic there; instruction admission stays advisory while the byte fallback is the only encoder
+- `tokens.py` (tiktoken) -> `source/tokens.d` (byte fallback only, `encoderIsFallback`); vendor cl100k data when real counts are wanted; instruction admission stays advisory while the byte fallback is the only encoder
 - Deferred: `a2a_*`, `acp_server`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
 - `mcp_client` -> `source/mcp.d` (stdio and streamable-HTTP transports done: config gate, handshake, namespaced calls, `.mbaete/mcp.json` + `--mcp-config`, spill-to-file, roots, schema flattening; `sse` declared but skipped at connect)
 - `skills.py` (SKILL.md progressive disclosure) -> `source/skills.d`: discovery precedence, system-prompt catalog, `use_skill`, `$name` mentions, `--no-skills`/`--skills-dir` done; `skills_cli.py` installer and metaskills deferred

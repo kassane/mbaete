@@ -41,10 +41,11 @@ See the repo, do the work, report what is true. Very much indeed.
   behind a `│` bar. Color reaches only a terminal that wants it
   (`NO_COLOR` unset, `TERM` not `dumb`); pipes and files always get
   plain text.
-- Config precedence: flags beat env, env beats project `mbaete.toml`,
-  which beats global `config.toml`, which beats defaults. The project
-  file never supplies `base_url`, `api_key` or `cache_dir`, and its
-  `[mcp_servers]` needs `--mcp-project`.
+- Config precedence: flags beat everything. `MBAETE_MODEL` then beats
+  `model` in config, while `base_url` and `api_key` in config beat
+  `OPENAI_API_BASE` and `OPENAI_API_KEY`. Project `mbaete.toml` beats
+  global `config.toml`, and the project file never supplies `base_url`,
+  `api_key` or `cache_dir`; its `[mcp_servers]` needs `--mcp-project`.
 - MCP tools over stdio or streamable HTTP. `[mcp_servers.<name>]`
   entries spawn a server or name a `url`, and their tools show up as
   `mcp__<server>__<tool>`; every result comes back under an
@@ -82,11 +83,16 @@ See the repo, do the work, report what is true. Very much indeed.
 ## Not yet
 
 a2a/acp servers, audit, secret encryption, command execution in a
-sandbox, skill metaprograms and the skills installer.
+sandbox, skill metaprograms and the skills installer, summarization
+when a session outgrows the window (long requests are pruned, never
+condensed), the `sse` MCP transport, and tools past read, write, edit,
+delete, list, grep and `use_skill` (`outline`, `todo`, `fetch_url`,
+`view_image`, batch reads). Token counts are byte estimates, so the
+context gauge is approximate.
 
 ## Build
 
-    dub build      # ldc2 + dub + sqlite3 dev headers
+    dub build      # ldc2 + dub + sqlite3 and libcurl dev headers
     dub test
 
 Output lands in `build/mbaete`.
