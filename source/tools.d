@@ -3,7 +3,7 @@ module mbaete.tools;
 import std.algorithm : any, sort;
 import std.array : join, replace, split;
 import std.conv : to;
-import std.ascii : isAlpha, isHexDigit;
+import std.ascii : isAlpha, isDigit, isHexDigit;
 import std.datetime : Clock, UTC;
 import std.digest : LetterCase, toHexString;
 import std.digest.sha : sha256Of;
@@ -36,6 +36,8 @@ enum defaultMaxOutputBytes = 50 * 1024;
 enum defaultMaxReadLines = 2000;
 enum maxLineLength = 2000;
 enum binaryCheckBytes = 8 * 1024;
+/// One read_multiple_files call may request at most this many entries.
+enum maxReadFiles = 20;
 enum checkSumHexLen = 8;
 enum maxListResults = 100;
 enum maxListWalkEntries = 20_000;
@@ -447,7 +449,8 @@ Read a file as numbered lines (or list a directory). The output ends with a
 `[checksum=...]` trailer so a later edit can prove the file did not change.
 +/
 string readFile(const(string) filePath, const(ToolContext) ctx,
-    long offset = 1, long limit = defaultMaxReadLines, long tail = -1)
+    long offset = 1, long limit = defaultMaxReadLines, long tail = -1,
+    FileAccessTracker stage = null)
 {
     string resolved;
     try
@@ -566,9 +569,13 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
     }
 
     // Only a read that reached the model counts: an empty file counts, a
-    // window that produced no line does not.
-    if (ctx.tracker !is null && (emittedLines > 0 || lines.length == 0))
-        trackerOf(ctx).recordRead(resolved);
+    // window that produced no line does not. A batch stages its reads and
+    // folds them in only once the section is emitted.
+    FileAccessTracker sink = stage;
+    if (sink is null && ctx.tracker !is null)
+        sink = trackerOf(ctx);
+    if (sink !is null && (emittedLines > 0 || lines.length == 0))
+        sink.recordRead(resolved);
 
     auto remaining = cast(long) lines.length - (cast(long) start + cast(long) emittedLines);
     auto result = join(emitted, "\n");
@@ -577,6 +584,265 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
             remaining, start + emittedLines + 1);
     auto suffix = format("[checksum=%s]", checksumOf(raw));
     return result.length ? result ~ "\n" ~ suffix : suffix;
+}
+
+/// The arguments one read asked for, rendered the way the batch shows
+/// them: `tail=N`, or `offset=O limit=L`.
+private string formatReadRequest(long offset, long limit, bool hasTail, long tailLines)
+{
+    if (hasTail)
+        return format("tail=%s", tailLines);
+    return format("offset=%s limit=%s", offset, limit);
+}
+
+/// One entry's section: header lines, then content or the inline error.
+private string buildReadSection(const(string) title, const(string) status,
+    const(string) request, const(string) 
+    body, bool truncated,
+    const(string) nextOffset, const(string) checksum)
+{
+    string[] parts = [
+        format("=== FILE: %s ===", title), "status: " ~ status,
+        "request: " ~ request
+    ];
+    if (status == "ok")
+    {
+        parts ~= "content_truncated: " ~ (truncated ? "true" : "false");
+        if (checksum.length)
+            parts ~= "checksum: " ~ checksum;
+        if (body.length)
+            parts ~= body;
+        if (nextOffset.length)
+            parts ~= format("[next_offset=%s]", nextOffset);
+    }
+    else
+        parts ~= body;
+    return join(parts, "\n");
+}
+
+/// A read result split the way the batch needs it: content without the
+/// trailing checksum and pagination lines, whether the content was
+/// paginated or clipped, and the two extracted values.
+private struct ReadParts
+{
+    string content;
+    bool truncated;
+    string nextOffset;
+    string checksum;
+}
+
+private ReadParts splitReadResult(const(string) result)
+{
+    ReadParts p;
+    auto lines = splitTextLines(result);
+    if (lines.length)
+    {
+        auto last = lines[$ - 1];
+        enum checksumPrefix = "[checksum=";
+        if (last.length > checksumPrefix.length + 1 && last.startsWith(checksumPrefix)
+            && last[$ - 1] == ']')
+        {
+            p.checksum = last[checksumPrefix.length .. $ - 1];
+            lines = lines[0 .. $ - 1];
+        }
+    }
+    if (lines.length)
+    {
+        auto last = lines[$ - 1];
+        enum offsetMarker = "use offset=";
+        if (last.length > 2 && last[0] == '[' && last[$ - 1] == ']'
+            && indexOf(last, offsetMarker) >= 0)
+        {
+            p.truncated = true;
+            // Digits only, the way the reference's offset=(\d+) reads it:
+            // the trailer continues with " to continue" after the number.
+            auto at = last.indexOf("offset=");
+            if (at >= 0)
+            {
+                auto from = at + "offset=".length;
+                auto to = from;
+                while (to < last.length - 1 && isDigit(last[to]))
+                    ++to;
+                p.nextOffset = last[from .. to];
+            }
+            lines = lines[0 .. $ - 1];
+        }
+    }
+    // A clipped line shows more than the cap after its "N: " prefix; the
+    // reference reads that as truncated content too.
+    if (!p.truncated)
+        foreach (line; lines)
+        {
+            auto cut = indexOf(line, ": ");
+            auto shown = cut >= 0 ? line[cut + 2 .. $] : "";
+            if (countChars(shown) > maxLineLength)
+            {
+                p.truncated = true;
+                break;
+            }
+        }
+    p.content = join(lines, "\n");
+    return p;
+}
+
+/// The Python type name the reference prints for a misplaced value, so a
+/// malformed batch entry reads the same in both.
+private string pyTypeName(const(JSONValue) v)
+{
+    switch (v.type)
+    {
+    case JSONType.object:
+        return "dict";
+    case JSONType.array:
+        return "list";
+    case JSONType.string:
+        return "str";
+    case JSONType.integer:
+    case JSONType.uinteger:
+        return "int";
+    case JSONType.float_:
+        return "float";
+    case JSONType.true_:
+    case JSONType.false_:
+        return "bool";
+    case JSONType.null_:
+        return "NoneType";
+    default:
+        return "value";
+    }
+}
+
+/// One batch entry parsed, read and rendered. `ok` reports whether the
+/// read succeeded; `staged` carries its reads for the caller to absorb
+/// once the section is emitted.
+private string readOneEntry(const(JSONValue) entry, size_t index,
+    const(ToolContext) ctx, out bool ok, out FileAccessTracker staged)
+{
+    ok = false;
+    staged = null;
+    if (entry.type != JSONType.object)
+    {
+        return buildReadSection(format("file %s", index + 1), "error",
+            formatReadRequest(1, ctx.maxReadLines, false, 0),
+            format("error: expected object or string, got %s", pyTypeName(entry)),
+            false, null, null);
+    }
+
+    auto fpv = argOf(entry, "file_path");
+    string filePath;
+    if (fpv !is null && (*fpv).type == JSONType.string)
+        filePath = (*fpv).str;
+    auto title = filePath.length ? filePath : format("file %s", index + 1);
+    if (fpv is null)
+        return buildReadSection(title, "error",
+            formatReadRequest(1, ctx.maxReadLines, false, 0),
+            "error: missing file_path", false, null, null);
+    if ((*fpv).type != JSONType.string)
+        return buildReadSection(title, "error",
+            formatReadRequest(1, ctx.maxReadLines, false, 0),
+            typeErr("read_multiple_files", "file_path", "a string"),
+            false, null, null);
+
+    long offset, limit, tailLines;
+    bool hasTail;
+    if (auto err = parseReadRequest(entry, ctx, offset, limit, hasTail, tailLines))
+        return buildReadSection(title, "error",
+            formatReadRequest(offset, limit, false, 0), err, false, null, null);
+
+    auto request = formatReadRequest(offset, limit, hasTail, tailLines);
+
+    // Directories are listings, not reads: the batch refuses them so a
+    // model does not get a dump where it asked for content.
+    try
+    {
+        auto resolved = safeResolve(filePath, ctx.baseDir, ctx.mode,
+            ctx.extraReadRoots, ctx.extraWriteRoots);
+        if (exists(resolved) && isDir(resolved))
+            return buildReadSection(title, "error", request,
+                "error: is a directory, use read_file to list directories",
+                false, null, null);
+    }
+    catch (PathError)
+    {
+        // The read below renders the path error in its own wording.
+    }
+
+    staged = ctx.tracker !is null ? new FileAccessTracker : null;
+    auto result = readFile(filePath, ctx, offset, limit,
+        hasTail ? tailLines : -1, staged);
+    if (result.startsWith("error:"))
+        return buildReadSection(title, "error", request, result, false, null, null);
+
+    auto parts = splitReadResult(result);
+    ok = true;
+    return buildReadSection(title, "ok", request, parts.content, parts.truncated,
+        parts.nextOffset, parts.checksum);
+}
+
+/++
+Batch read: one section per entry with its errors inline, tallies in the
+header, and a size budget that drops whole trailing sections instead of
+clipping them mid-file. The batch never fails as a whole.
++/
+private string readFiles(const(JSONValue) args, const(ToolContext) ctx)
+{
+    auto fv = argOf(args, "files");
+    const(JSONValue)[] entries;
+    if (fv !is null && (*fv).type == JSONType.string)
+    {
+        JSONValue only;
+        only["file_path"] = JSONValue((*fv).str);
+        entries = [only];
+    }
+    else if (fv !is null && (*fv).type == JSONType.array)
+        entries = (*fv).array;
+    else
+        return "error: 'files' must be an array";
+    if (!entries.length)
+        return "error: read_files requires a non-empty 'files' array. Each entry is "
+            ~ "either a path string or an object like {\"file_path\": \"...\", "
+            ~ "\"offset\": 1, \"limit\": 200}. To read a single file, use read_file instead.";
+    if (entries.length > maxReadFiles)
+        return format("error: too many files requested (%s), maximum is %s",
+            entries.length, maxReadFiles);
+
+    string[] sections;
+    long succeeded, failed;
+    size_t skipped, totalBytes;
+    foreach (i, entry; entries)
+    {
+        bool ok;
+        FileAccessTracker staged;
+        auto section = readOneEntry(entry, i, ctx, ok, staged);
+        auto sectionBytes = section.length + 2;
+        if (totalBytes + sectionBytes > ctx.maxOutputBytes && sections.length)
+        {
+            skipped = entries.length - i;
+            break;
+        }
+        sections ~= section;
+        if (staged !is null)
+            trackerOf(ctx).absorb(staged);
+        totalBytes += sectionBytes;
+        if (ok)
+            ++succeeded;
+        else
+            ++failed;
+        if (totalBytes > ctx.maxOutputBytes)
+        {
+            skipped = entries.length - (i + 1);
+            break;
+        }
+    }
+
+    auto output = format("files_succeeded: %s\nfiles_with_errors: %s\nbatch_truncated: %s",
+        succeeded, failed, skipped ? "true" : "false");
+    if (sections.length)
+        output ~= "\n\n" ~ join(sections, "\n\n");
+    if (skipped)
+        output ~= format("\n\n[batch_truncated: %s file(s) skipped due to size limit]",
+            skipped);
+    return output;
 }
 
 /// rename(2) first, copy+remove across filesystems.
@@ -1202,7 +1468,8 @@ private GrepFileResult grepFile(const(string) path, const(Regex!char) re,
                 // signed math: lineNo - contextLines may go negative
                 if (blocks.length
                     && cast(long) lineNo - cast(long) contextLines
-                        <= cast(long)(blocks[$ - 1].entries[$ - 1].lineNo + 1))
+                    <= cast(long)(
+                        blocks[$ - 1].entries[$ - 1].lineNo + 1))
                 {
                     auto prevEnd = blocks[$ - 1].entries[$ - 1].lineNo;
                     foreach (ctxE; before)
@@ -1291,9 +1558,8 @@ maxGrepFiles eligible files are visited — results are newest-file first.
 string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
     const(string) include = "", bool caseInsensitive = false, long contextLinesRaw = 0)
 {
-    auto contextLines = contextLinesRaw < 0 ? 0
-        : contextLinesRaw > maxGrepContextLines ? maxGrepContextLines
-        : cast(size_t) contextLinesRaw;
+    auto contextLines = contextLinesRaw < 0 ? 0 : contextLinesRaw > maxGrepContextLines ? maxGrepContextLines : cast(
+        size_t) contextLinesRaw;
 
     if (include.length && ctx.mode != FilesMode.unrestricted)
     {
@@ -1337,8 +1603,7 @@ string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
         // '**/' keeps '*.py' matching at any depth, root included; an
         // empty include must not become '**/' (its empty trailing segment
         // matches no filename at all), so it maps to '**/*'.
-        auto includePattern = !include.length ? "**/*"
-            : include.startsWith("**/") ? include : "**/" ~ include;
+        auto includePattern = !include.length ? "**/*" : include.startsWith("**/") ? include : "**/" ~ include;
         string[] stack = [root];
         while (stack.length)
         {
@@ -1475,9 +1740,11 @@ string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
 
     auto result = join(parts, "\n");
     if (totalFound > maxGrepMatches || byteTruncated)
-        notes = [format(
-                "Results truncated: showing first %s matches. Use a more specific pattern or path.",
-                maxGrepMatches)] ~ notes;
+        notes = [
+        format(
+            "Results truncated: showing first %s matches. Use a more specific pattern or path.",
+            maxGrepMatches)
+    ] ~ notes;
     if (notes.length)
         result ~= "\n(" ~ join(notes, " ") ~ ")";
     return result;
@@ -1507,9 +1774,17 @@ private string coerceInt(const(JSONValue) v, const(string) name, ref long value)
         value = v.integer;
         return null;
     case JSONType.uinteger:
-        value = cast(long) v.uinteger;
+        // A count past long.max behaves like any other unreachable line
+        // number: clamp instead of wrapping to a negative offset.
+        value = v.uinteger > long.max ? long.max : cast(long) v.uinteger;
         return null;
     case JSONType.float_:
+        // The reference raises on int(2.5), so 2.5 must not become 2;
+        // NaN and the infinities are not integers either and must not
+        // reach the cast.
+        if (v.floating != v.floating || v.floating > long.max
+            || v.floating < long.min || v.floating != cast(long) v.floating)
+            return format("error: %s must be an integer", name);
         value = cast(long) v.floating;
         return null;
     case JSONType.string:
@@ -1537,6 +1812,60 @@ private string coerceIntArg(const(JSONValue) args, const(string) key,
     if (v is null)
         return null;
     return coerceInt(*v, name, value);
+}
+
+/++
+One read request's integers, parsed the way read_file and every batch
+entry parse them: offset/limit coerce, the first truthy of tail_lines
+then tail wins, and an explicit offset meets tail_lines by refusing
+(over 1 line) or dropping the tail. On failure the earlier values stay
+at the stage they reached, so the caller can render the request line the
+reference shows for that stage.
++/
+private string parseReadRequest(const(JSONValue) args, const(ToolContext) ctx,
+    out long offset, out long limit, out bool hasTail, out long tailLines)
+{
+    offset = 1;
+    if (auto err = coerceIntArg(args, "offset", "offset", offset))
+        return err;
+    limit = ctx.maxReadLines;
+    if (auto err = coerceIntArg(args, "limit", "limit", limit))
+        return err;
+
+    // tail = first truthy of tail_lines, then tail: the fallthrough
+    // keeps a present-but-null tail out of play, like `x or y`.
+    const(JSONValue)* tailVal;
+    auto vt = argOf(args, "tail_lines");
+    if (vt !is null && isTruthy(*vt))
+        tailVal = vt;
+    else
+    {
+        auto va = argOf(args, "tail");
+        if (va !is null && va.type != JSONType.null_)
+            tailVal = va;
+    }
+    hasTail = tailVal !is null;
+    tailLines = 0;
+    if (hasTail)
+    {
+        if (tailVal.type == JSONType.true_ || tailVal.type == JSONType.false_)
+            return "error: tail_lines must be an integer line count, not a boolean";
+        if (coerceInt(*tailVal, "tail_lines", tailLines) !is null)
+            return "error: tail_lines must be an integer line count";
+    }
+    if (hasTail && argOf(args, "offset") !is null)
+    {
+        if (tailLines > 1)
+            return format(
+                "error: cannot combine 'offset' and 'tail_lines'. "
+                    ~ "To read the last %s lines, drop 'offset' and keep tail_lines=%s. "
+                    ~ "To paginate forward from line %s, drop 'tail_lines' and keep offset=%s.",
+                tailLines, tailLines, offset, offset);
+        hasTail = false;
+    }
+    else if (hasTail)
+        offset = 1;
+    return null;
 }
 
 /// Text for a missing required argument: the KeyError the calling loop
@@ -1644,6 +1973,27 @@ private JSONValue params(JSONValue[string] properties, const(string)[] required)
     return v;
 }
 
+/// The batch tool's `files` array: one object per read request, capped
+/// at maxReadFiles entries.
+private JSONValue batchFilesProp(long readLimit)
+{
+    JSONValue item = params([
+        "file_path": strProp("Path to the file to read."),
+        "offset": intProp("1-based line number to start from. Defaults to 1.", 1),
+        "limit": intProp(format("Maximum number of lines to return. Defaults to %s.",
+                readLimit), readLimit),
+        "tail_lines": intProp(
+            "Number of lines to return from the end of the file. Mutually exclusive "
+                ~ "with offset; pass at most one of the two.", noBound, 1),
+    ], ["file_path"]);
+    JSONValue v;
+    v["type"] = "array";
+    v["description"] = "List of file read requests.";
+    v["items"] = item;
+    v["maxItems"] = JSONValue(maxReadFiles);
+    return v;
+}
+
 private JSONValue functionTool(const(string) name, const(string) description, JSONValue parameters)
 {
     JSONValue fn;
@@ -1674,60 +2024,69 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
             ~ "shows the next offset. Appends a [checksum=...] trailer: pass it "
             ~ "to a later edit_file to catch changes between read and edit.",
         params([
-            "file_path": strProp("Path to the file or directory to read."),
-            "offset": intProp("1-based line number to start reading from.", 1),
-            "limit": intProp("Maximum number of lines to return.", readLimit),
-            "tail_lines": intProp(
-                "Lines to return from the end of the file. Mutually exclusive with offset.",
-                noBound, 1),
-        ], ["file_path"]));
+        "file_path": strProp("Path to the file or directory to read."),
+        "offset": intProp("1-based line number to start reading from.", 1),
+        "limit": intProp("Maximum number of lines to return.", readLimit),
+        "tail_lines": intProp(
+            "Lines to return from the end of the file. Mutually exclusive with offset.",
+            noBound, 1),
+    ], ["file_path"]));
+    list ~= functionTool("read_multiple_files",
+        "Prefer this over multiple read_file calls when you know which "
+            ~ "files you need. Reads a batch, each with optional "
+            ~ "offset/limit/tail_lines. Per-file errors are inline; the batch "
+            ~ "never fails as a whole.",
+        params(["files": batchFilesProp(readLimit)], ["files"]));
     list ~= functionTool("write_file",
         "Create or overwrite a file with content, or atomically rename move_from "
             ~ "to file_path (never both). Parent directories are created. Returns "
             ~ "a [checksum=...] trailer for the bytes written or moved.",
         params([
-            "file_path": strProp("Destination path."),
-            "content": strProp("The content to write. Do not set with move_from."),
-            "move_from": strProp(
-                "Source path to atomically rename to file_path. Do not set with content."),
-        ], ["file_path"]));
+        "file_path": strProp("Destination path."),
+        "content": strProp("The content to write. Do not set with move_from."),
+        "move_from": strProp(
+            "Source path to atomically rename to file_path. Do not set with content."),
+    ], ["file_path"]));
     list ~= functionTool("edit_file",
         "Replace old_string with new_string in an existing file. Prefer this over "
             ~ "write_file for changes. Returns a fresh [checksum=...] trailer, so "
             ~ "consecutive edits chain without re-reading.",
-        params([
+        params(
+            [
             "file_path": strProp("Path to the file to edit."),
             "old_string": strProp(
-                "Exact text to find and replace. When it appears more than once, "
-                    ~ "add line_number or widen it with more context."),
+            "Exact text to find and replace. When it appears more than once, "
+            ~ "add line_number or widen it with more context."),
             "new_string": strProp("The replacement text."),
             "replace_all": boolProp("Replace every occurrence.", false),
             "line_number": intProp(
-                "1-based line number from read_file: only replace the match touching this line."),
+            "1-based line number from read_file: only replace the match touching this line."),
             "checksum": strProp(
-                "Latest [checksum=...] reported for this path; the edit fails if the file no longer hashes to it."),
-        ], ["file_path", "old_string", "new_string"]));
+            "Latest [checksum=...] reported for this path; the edit fails if the file no longer hashes to it."),
+    ], ["file_path", "old_string", "new_string"]));
     list ~= functionTool("delete_file",
         "Delete a file by moving it to the trash. Directories are refused.",
-        params(["file_path": strProp("Path to the file to delete.")], ["file_path"]));
+        params(["file_path": strProp("Path to the file to delete.")], [
+            "file_path"
+    ]));
     list ~= functionTool("list_files",
         "Recursively list files matching a glob, newest first, relative to the "
             ~ "base directory.",
         params([
-            "pattern": strProp("Glob pattern to match files, e.g. \"**/*.py\"."),
-            "path": strProp("Directory or file to search in, relative to the base directory."),
-        ], ["pattern"]));
+        "pattern": strProp("Glob pattern to match files, e.g. \"**/*.py\"."),
+        "path": strProp("Directory or file to search in, relative to the base directory."),
+    ], ["pattern"]));
     list ~= functionTool("grep",
         "Search file contents with a regular expression; matches are grouped by "
             ~ "file with line numbers, newest files first.",
         params([
-            "pattern": strProp("Regular expression to search for."),
-            "path": strProp("Directory or file to search in, relative to the base directory."),
-            "include": strProp("Glob filter for filenames, e.g. \"*.py\"."),
-            "case_insensitive": boolProp("Search case-insensitively.", false),
-            "context_lines": intProp(
-                "Surrounding lines to show before and after each match.", 0, 0),
-        ], ["pattern"]));
+        "pattern": strProp("Regular expression to search for."),
+        "path": strProp("Directory or file to search in, relative to the base directory."),
+        "include": strProp("Glob filter for filenames, e.g. \"*.py\"."),
+        "case_insensitive": boolProp("Search case-insensitively.", false),
+        "context_lines": intProp(
+            "Surrounding lines to show before and after each match.", 0, 0),
+    ], ["pattern"]));
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -1761,7 +2120,8 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 
 /// Tool names the loop may receive. Unknown names get this list back.
 enum string[] availableTools = [
-    "read_file", "write_file", "edit_file", "delete_file", "list_files", "grep",
+    "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
+    "list_files", "grep",
 ];
 
 /// Alternate names models still emit, mapped to an available tool. They
@@ -1780,6 +2140,8 @@ private string aliasTarget(const(string) name)
         return "write_file";
     case "file_read":
         return "read_file";
+    case "read_files":
+        return "read_multiple_files";
     case "file_edit":
         return "edit_file";
     default:
@@ -1834,50 +2196,19 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
     switch (name)
     {
     case "read_file":
+        // The reference coerces the integers before it touches file_path,
+        // so a bad offset reports itself even when the path is missing.
+        long offset, limit, tailLines;
+        bool hasTail;
+        if (auto err = parseReadRequest(args, ctx, offset, limit, hasTail, tailLines))
+            return err;
         string filePath;
         if (auto err = requireStr(args, name, "file_path", filePath))
             return err;
-        long offset = 1;
-        if (auto err = coerceIntArg(args, "offset", "offset", offset))
-            return err;
-        long limit = ctx.maxReadLines;
-        if (auto err = coerceIntArg(args, "limit", "limit", limit))
-            return err;
-
-        // tail = first truthy of tail_lines, then tail: the fallthrough
-        // keeps a present-but-null tail out of play, like `x or y`.
-        const(JSONValue)* tailVal;
-        auto vt = argOf(args, "tail_lines");
-        if (vt !is null && isTruthy(*vt))
-            tailVal = vt;
-        else
-        {
-            auto va = argOf(args, "tail");
-            if (va !is null && va.type != JSONType.null_)
-                tailVal = va;
-        }
-        bool hasTail = tailVal !is null;
-        long tailLines = 0;
-        if (hasTail)
-        {
-            if (tailVal.type == JSONType.true_ || tailVal.type == JSONType.false_)
-                return "error: tail_lines must be an integer line count, not a boolean";
-            if (coerceInt(*tailVal, "tail_lines", tailLines) !is null)
-                return "error: tail_lines must be an integer line count";
-        }
-        if (hasTail && argOf(args, "offset") !is null)
-        {
-            if (tailLines > 1)
-                return format(
-                    "error: cannot combine 'offset' and 'tail_lines'. "
-                        ~ "To read the last %s lines, drop 'offset' and keep tail_lines=%s. "
-                        ~ "To paginate forward from line %s, drop 'tail_lines' and keep offset=%s.",
-                    tailLines, tailLines, offset, offset);
-            hasTail = false;
-        }
-        else if (hasTail)
-            offset = 1;
         return readFile(filePath, ctx, offset, limit, hasTail ? tailLines : -1);
+
+    case "read_multiple_files":
+        return readFiles(args, ctx);
 
     case "write_file":
         string filePath;
@@ -1995,7 +2326,7 @@ version (unittest)
         }
     }
 
-    @("schemas advertise the six tools")
+    @("schemas advertise the seven tools")
     unittest
     {
         auto json = parseJSON(toolSchemas().toJSON());
@@ -2035,7 +2366,9 @@ version (unittest)
         auto fn = skillTool["function"];
         assert(fn["description"].str.canFind("Available skills: audit, ship"));
         auto nameProp = fn["parameters"]["properties"]["name"];
-        assert(nameProp["enum"].array.map!(v => v.str).array == ["audit", "ship"]);
+        assert(nameProp["enum"].array.map!(v => v.str).array == [
+            "audit", "ship"
+        ]);
         assert(fn["parameters"]["required"].array[0].str == "name");
 
         // A long catalog falls back to a count instead of a name list.
@@ -2055,13 +2388,16 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         mkdirRecurse(buildPath(dir, "skills", "deploy"));
         write(buildPath(dir, "skills", "deploy", "SKILL.md"),
             "---\nname: deploy\ndescription: Ship it\n---\n\nShip it now.\n");
-        ctx.skills = ["deploy": SkillInfo("deploy", "Ship it",
-                buildPath(dir, "skills", "deploy"), true)];
+        ctx.skills = [
+            "deploy": SkillInfo("deploy", "Ship it",
+                buildPath(dir, "skills", "deploy"), true)
+        ];
 
         JSONValue a;
         a["name"] = JSONValue("deploy");
@@ -2073,7 +2409,7 @@ version (unittest)
         bad["name"] = JSONValue("nope");
         assert(dispatch("use_skill", bad, ctx) == "error: unknown skill: 'nope'");
         assert(dispatch("use_skill", jobj(), ctx)
-            == "error: tool 'use_skill' raised KeyError: 'name'");
+                == "error: tool 'use_skill' raised KeyError: 'name'");
         // No skills at all: the tool is not advertised and dispatch says so.
         auto empty = ToolContext(dir);
         assert(dispatch("use_skill", a, empty) == "error: unknown skill: 'deploy'");
@@ -2083,7 +2419,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "f.txt"), "one\ntwo\nthree\n");
 
@@ -2117,7 +2454,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "f.txt"), "x\n");
 
@@ -2133,7 +2471,7 @@ version (unittest)
         c["file_path"] = JSONValue("f.txt");
         c["tail_lines"] = JSONValue(true);
         assert(dispatch("read_file", c, ctx)
-            == "error: tail_lines must be an integer line count, not a boolean");
+                == "error: tail_lines must be an integer line count, not a boolean");
 
         JSONValue d;
         d["file_path"] = JSONValue("f.txt");
@@ -2146,11 +2484,200 @@ version (unittest)
         assert(dispatch("read_file", m, ctx).canFind("path does not exist"));
     }
 
+    @("read_multiple_files batches reads with inline errors")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit)
+            cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        write(buildPath(dir, "a.txt"), "one\ntwo\nthree\n");
+        write(buildPath(dir, "b.txt"), "beta\n");
+
+        JSONValue a;
+        a["file_path"] = JSONValue("a.txt");
+        a["limit"] = JSONValue(2);
+        JSONValue b;
+        b["file_path"] = JSONValue("b.txt");
+        JSONValue missing;
+        missing["file_path"] = JSONValue("gone.txt");
+        JSONValue files;
+        files.array = [a, b, missing];
+        JSONValue args;
+        args["files"] = files;
+
+        auto out_ = dispatch("read_multiple_files", args, ctx);
+        assert(out_.canFind("files_succeeded: 2"));
+        assert(out_.canFind("files_with_errors: 1"));
+        assert(out_.canFind("batch_truncated: false"));
+        assert(out_.canFind("=== FILE: a.txt ==="));
+        assert(out_.canFind("request: offset=1 limit=2"));
+        assert(out_.canFind("content_truncated: true"));
+        assert(out_.canFind("2: two"));
+        assert(!out_.canFind("3: three"));
+        assert(out_.canFind("[next_offset=3]"));
+        assert(out_.canFind("checksum: "
+                ~ checksumOf(cast(const(ubyte)[]) "one\ntwo\nthree\n")));
+        assert(!out_.canFind("[checksum=")); // extracted into its own line
+        assert(out_.canFind("=== FILE: b.txt ==="));
+        assert(out_.canFind("=== FILE: gone.txt ==="));
+        assert(out_.canFind("status: error"));
+        assert(out_.canFind("error: path does not exist"));
+
+        // A bare path string wraps into a one-entry batch.
+        JSONValue bare;
+        bare["files"] = JSONValue("b.txt");
+        auto one = dispatch("read_multiple_files", bare, ctx);
+        assert(one.canFind("=== FILE: b.txt ===") && one.canFind("1: beta"));
+        assert(one.canFind("files_succeeded: 1"));
+    }
+
+    @("read_multiple_files guards malformed batches")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit)
+            cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        mkdirRecurse(buildPath(dir, "sub"));
+        write(buildPath(dir, "f.txt"), "x\n");
+
+        JSONValue[] none;
+        JSONValue empty;
+        empty.array = none;
+        JSONValue a;
+        a["files"] = empty;
+        assert(dispatch("read_multiple_files", a, ctx)
+                .canFind("requires a non-empty 'files' array"));
+
+        JSONValue notArray;
+        notArray["files"] = JSONValue(1);
+        assert(dispatch("read_multiple_files", notArray, ctx)
+                == "error: 'files' must be an array");
+
+        JSONValue[] arr;
+        foreach (i; 0 .. maxReadFiles + 1)
+        {
+            JSONValue item;
+            item["file_path"] = JSONValue("f.txt");
+            arr ~= item;
+        }
+        JSONValue many;
+        many.array = arr;
+        JSONValue over;
+        over["files"] = many;
+        assert(dispatch("read_multiple_files", over, ctx)
+                .canFind("maximum is 20"));
+
+        JSONValue[] single;
+        JSONValue number;
+        number["file_path"] = JSONValue(5);
+        single ~= number;
+        JSONValue badType;
+        badType.array = single;
+        JSONValue badArgs;
+        badArgs["files"] = badType;
+        auto wrongType = dispatch("read_multiple_files", badArgs, ctx);
+        assert(wrongType.canFind("raised TypeError: 'file_path' must be a string"));
+        assert(wrongType.canFind("files_with_errors: 1"));
+
+        JSONValue[] mixed;
+        mixed ~= JSONValue(7);
+        JSONValue mixedArr;
+        mixedArr.array = mixed;
+        JSONValue mixedArgs;
+        mixedArgs["files"] = mixedArr;
+        auto badEntry = dispatch("read_multiple_files", mixedArgs, ctx);
+        assert(badEntry.canFind("expected object or string, got int"));
+
+        JSONValue[] dirs;
+        JSONValue dirEntry;
+        dirEntry["file_path"] = JSONValue("sub");
+        dirs ~= dirEntry;
+        JSONValue dirArr;
+        dirArr.array = dirs;
+        JSONValue dirArgs;
+        dirArgs["files"] = dirArr;
+        assert(dispatch("read_multiple_files", dirArgs, ctx)
+                .canFind("is a directory, use read_file to list directories"));
+
+        // tail_lines with an explicit offset refuses, like read_file.
+        JSONValue[] tails;
+        JSONValue t;
+        t["file_path"] = JSONValue("f.txt");
+        t["offset"] = JSONValue(1);
+        t["tail_lines"] = JSONValue(3);
+        tails ~= t;
+        JSONValue tailArr;
+        tailArr.array = tails;
+        JSONValue tailArgs;
+        tailArgs["files"] = tailArr;
+        assert(dispatch("read_multiple_files", tailArgs, ctx)
+                .canFind("cannot combine 'offset' and 'tail_lines'"));
+    }
+
+    @("batch reads stage the guard until a section is emitted")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit)
+            cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        ctx.tracker = new FileAccessTracker;
+        ctx.maxOutputBytes = 200;
+        write(buildPath(dir, "a.txt"), "x\n");
+        write(buildPath(dir, "b.txt"), "y\n");
+
+        JSONValue a;
+        a["file_path"] = JSONValue("a.txt");
+        JSONValue b;
+        b["file_path"] = JSONValue("b.txt");
+        JSONValue files;
+        files.array = [a, b];
+        JSONValue args;
+        args["files"] = files;
+
+        auto out_ = dispatch("read_multiple_files", args, ctx);
+        assert(out_.canFind("=== FILE: a.txt ==="));
+        assert(!out_.canFind("=== FILE: b.txt ==="));
+        assert(out_.canFind("batch_truncated: true"));
+        assert(out_.canFind("[batch_truncated: 1 file(s) skipped due to size limit]"));
+
+        // The emitted section counts as a read; the dropped one does not.
+        JSONValue w;
+        w["file_path"] = JSONValue("a.txt");
+        w["content"] = JSONValue("new");
+        assert(dispatch("write_file", w, ctx).canFind("Wrote 3 bytes to a.txt"));
+        w["file_path"] = JSONValue("b.txt");
+        assert(dispatch("write_file", w, ctx).canFind("hasn't been read first"));
+        assert(readText(buildPath(dir, "b.txt")) == "y\n");
+    }
+
+    @("the batch schema caps files and requires file_path")
+    unittest
+    {
+        auto json = parseJSON(toolSchemas().toJSON());
+        foreach (tool; json.array)
+            if (tool["function"]["name"].str == "read_multiple_files")
+            {
+                auto files = tool["function"]["parameters"]["properties"]["files"];
+                assert(files["type"].str == "array");
+                assert(files["maxItems"].integer == maxReadFiles);
+                auto item = files["items"].object;
+                assert(item["required"].array[0].str == "file_path");
+                assert(item["properties"]["offset"].object["default"].integer == 1);
+                assert(item["properties"]["tail_lines"].object["minimum"].integer == 1);
+                return;
+            }
+        assert(false, "read_multiple_files schema missing");
+    }
+
     @("write_file writes, moves and refuses contradictory modes")
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
 
         JSONValue a;
@@ -2184,7 +2711,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "e.txt"), "hello world\n");
         auto bytes = cast(const(ubyte)[]) "hello world\n";
@@ -2225,7 +2753,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "gone.txt"), "bye");
         mkdirRecurse(buildPath(dir, "sub"));
@@ -2248,7 +2777,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         ctx.tracker = new FileAccessTracker;
         write(buildPath(dir, "note.txt"), "original\n");
@@ -2299,7 +2829,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         mkdirRecurse(buildPath(dir, "src"));
         write(buildPath(dir, "src", "a.d"), "void a() {}\n");
@@ -2326,7 +2857,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "code.d"), "first needle\nplain line\nsecond needle\n");
         write(buildPath(dir, "notes.txt"), "needle in txt\n");
@@ -2371,7 +2903,8 @@ version (unittest)
     unittest
     {
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         auto ctx = ToolContext(dir);
 
         auto aliased = dispatch("search", jobj(), ctx);
@@ -2397,7 +2930,8 @@ version (unittest)
         assert(!fullGlobMatch("*", "a/b"));
 
         auto dir = scratchDir();
-        scope (exit) cleanupScratch(dir);
+        scope (exit)
+            cleanupScratch(dir);
         try
         {
             safeResolve("../escape.txt", dir, FilesMode.sandbox);

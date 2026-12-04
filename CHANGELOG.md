@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- Batch reads (`read_multiple_files`): one call takes up to 20 requests,
+  each with its own path and offset/limit/tail_lines, and returns one
+  `=== FILE: ===` section per entry with per-file errors inline — the
+  batch never fails as a whole. The header reports `files_succeeded`,
+  `files_with_errors` and `batch_truncated`; sections past the output
+  budget are dropped whole rather than clipped, and a dropped file's
+  read does not satisfy the read-before-write guard (batch reads stage
+  per file through the tracker's new `absorb` and fold in only when the
+  section is emitted). Directories are refused instead of listed, and
+  `read_files` dispatches as an alias.
+
+Changed:
+
+- Stricter integer arguments: `offset`, `limit` and `tail_lines` reject
+  fractional floats (2.5 is an error, not a silent 2) and counts past
+  `long.max` clamp instead of wrapping negative. `read_file` reports a
+  bad `offset` before a missing `file_path`, matching the reference's
+  argument order.
+
 ## 0.4.0 (2026-12-04)
 
 Added:

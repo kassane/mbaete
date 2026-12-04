@@ -18,7 +18,8 @@ See the repo, do the work, report what is true. Very much indeed.
 - Two ways to run. An interactive session, or a one-shot task:
   `mbaete "rename the module"`. Progress goes to stderr, only the final
   answer to stdout, so results pipe: `mbaete "summarize this repo" > notes.md`.
-- Sandboxed file tools: read, write, edit, delete, list, grep. Edits are
+- Sandboxed file tools: read (single or batch), write, edit, delete, list,
+  grep. Edits are
   checksum-guarded, deleted files go to a trash instead of vanishing, and
   every result is size-capped.
 - A read-before-write guard. Overwriting an existing file is refused
@@ -87,8 +88,8 @@ sandbox, skill metaprograms and the skills installer, summarization
 when a session outgrows the window (long requests are pruned, never
 condensed), the `sse` MCP transport, and tools past read, write, edit,
 delete, list, grep and `use_skill` (`outline`, `todo`, `fetch_url`,
-`view_image`, batch reads). Token counts are byte estimates, so the
-context gauge is approximate.
+`view_image`). Token counts are byte estimates, so the context gauge is
+approximate.
 
 ## Build
 

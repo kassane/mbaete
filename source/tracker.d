@@ -27,6 +27,21 @@ class FileAccessTracker
         writtenFiles[path] = true;
     }
 
+    /// Merge another tracker's history into this one: a batch read
+    /// stages its per-file records and folds them in only when that
+    /// file's section actually reaches the model.
+    void absorb(const FileAccessTracker other)
+    {
+        if (other is null)
+            return;
+        foreach (path, seen; other.readFiles)
+            if (seen)
+                readFiles[path] = true;
+        foreach (path, seen; other.writtenFiles)
+            if (seen)
+                writtenFiles[path] = true;
+    }
+
     /// Refusal string when `path` may not be written, null when it may.
     string checkWriteAllowed(const(string) path, bool exists) const
     {
@@ -38,6 +53,7 @@ class FileAccessTracker
     }
 }
 
+version(unittest):
 @("the guard refuses an unread existing file and allows the rest")
 unittest
 {
@@ -51,4 +67,10 @@ unittest
     tracker.recordWrite("/w/b.txt");
     assert(tracker.checkWriteAllowed("/w/b.txt", true) is null);
     assert(tracker.checkWriteAllowed("/w/c.txt", true) == writeBeforeReadError);
+    // A staged batch folds in through absorb, and only then.
+    auto staged = new FileAccessTracker;
+    staged.recordRead("/w/staged.txt");
+    assert(tracker.checkWriteAllowed("/w/staged.txt", true) == writeBeforeReadError);
+    tracker.absorb(staged);
+    assert(tracker.checkWriteAllowed("/w/staged.txt", true) is null);
 }
