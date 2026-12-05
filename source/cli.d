@@ -1,3 +1,4 @@
+/++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.cli;
 
 import std.array : join;

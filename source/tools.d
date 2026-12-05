@@ -1,3 +1,4 @@
+/++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.tools;
 
 import std.algorithm : any, sort;

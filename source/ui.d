@@ -1,3 +1,4 @@
+/++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.ui;
 
 import core.time : Duration;
