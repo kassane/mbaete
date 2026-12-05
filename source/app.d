@@ -14,7 +14,7 @@ import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
 import std.file : getcwd;
 import std.path : buildPath;
-import std.string : strip;
+import std.string : indexOf, strip;
 import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
@@ -71,27 +71,36 @@ private void drainQueuedInput(ref string[] pending, ref bool atEof)
         fcntl(STDIN_FILENO, F_SETFL, saved);
 
     auto buffer = new char[512]; // heap: the pointer leaves this scope
+    string partial; // bytes of a line already read but not yet terminated
     while (true)
     {
         const got = read(STDIN_FILENO, &buffer[0], buffer.length);
         if (got > 0)
         {
-            // A canonical read hands back one whole line; Ctrl-D can
-            // cut one short, and what it hands back is a line too.
-            auto line = buffer[0 .. got];
-            if (line.length && line[$ - 1] == '\n')
-                line = line[0 .. $ - 1];
-            pending ~= line.idup;
+            // One read can hand back only part of a long line, so keep
+            // the tail and queue each complete line as it closes.
+            partial ~= buffer[0 .. got];
+            for (ptrdiff_t nl; (nl = indexOf(partial, '\n')) >= 0;)
+            {
+                auto line = partial[0 .. nl];
+                pending ~= (line.length && line[$ - 1] == '\r'
+                    ? line[0 .. $ - 1] : line).idup;
+                partial = partial[nl + 1 .. $];
+            }
             continue;
         }
         if (got == 0)
         {
+            // Ctrl-D on a half line delivers what is typed as a line.
+            if (partial.length)
+                pending ~= partial.idup;
             atEof = true;
             break;
         }
         if (errno == EINTR)
             continue;
-        break; // EAGAIN: nothing complete is waiting
+        partial = null; // EAGAIN: no complete line, drop the tail
+        break;
     }
     tcflush(STDIN_FILENO, TCIFLUSH); // the partial line, if any
 }
