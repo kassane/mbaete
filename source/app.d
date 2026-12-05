@@ -24,6 +24,8 @@ import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoo
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
+import mbaete.thinking : ThinkingState;
+import mbaete.todo : TodoState;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
 import mbaete.tracker : FileAccessTracker;
@@ -114,6 +116,11 @@ int main(string[] args)
     // and either no_read_guard flag switches it off entirely.
     if (!opts.noReadGuard && !cfg.noReadGuard)
         ctx.tracker = new FileAccessTracker;
+
+    // think and todo keep their state outside the message history, so
+    // request pruning never drops the scratchpad or the checklist.
+    ctx.thinking = new ThinkingState;
+    ctx.todo = new TodoState;
 
     // Skills load once: the catalog rides in the prompt and the tool
     // list, and every skill outside the project joins the read roots so

@@ -557,7 +557,8 @@ private string preview(const(string) text, size_t limit)
 }
 
 /// Byte cap that never splits a UTF-8 sequence.
-private string cutValid(const(string) text, size_t limit)
+/// Cut text to at most limit bytes, backing off to a valid UTF-8 boundary.
+string cutValid(const(string) text, size_t limit)
 {
     if (text.length <= limit)
         return text;

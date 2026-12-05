@@ -4,6 +4,14 @@
 
 Added:
 
+- Two session-state tools: `think` records numbered scratchpad steps
+  with revisions and branches — the mode is inferred from stray
+  fields, a bad reference gets a corrected hint with the valid
+  numbers, and a repeated error falls back to one minimal thought;
+  `todo` keeps a 50-item checklist with add/done/remove/clear/list,
+  exact-then-prefix-then-substring matching, duplicate skipping and a
+  JSON-encoded-array unwrap. Both states live outside the message
+  history, so request pruning never touches them.
 - Batch reads (`read_multiple_files`): one call takes up to 20 requests,
   each with its own path and offset/limit/tail_lines, and returns one
   `=== FILE: ===` section per entry with per-file errors inline — the

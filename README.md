@@ -87,9 +87,9 @@ a2a/acp servers, audit, secret encryption, command execution in a
 sandbox, skill metaprograms and the skills installer, summarization
 when a session outgrows the window (long requests are pruned, never
 condensed), the `sse` MCP transport, and tools past read, write, edit,
-delete, list, grep and `use_skill` (`outline`, `todo`, `fetch_url`,
-`view_image`). Token counts are byte estimates, so the context gauge is
-approximate.
+delete, list, grep, `think`, `todo` and `use_skill` (`outline`,
+`fetch_url`, `view_image`). Token counts are byte estimates, so the
+context gauge is approximate.
 
 ## Build
 

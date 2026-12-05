@@ -23,6 +23,8 @@ import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
+import mbaete.thinking : ThinkingState;
+import mbaete.todo : TodoState;
 import mbaete.tracker : FileAccessTracker;
 
 /++
@@ -80,6 +82,10 @@ struct ToolContext
     SkillInfo[string] skills;
     /// Read-before-write guard; null when --no-read-guard turns it off.
     FileAccessTracker tracker;
+    /// think history; null until a session creates it.
+    ThinkingState thinking;
+    /// todo checklist; same lifecycle as thinking.
+    TodoState todo;
 }
 
 /++
@@ -99,6 +105,21 @@ mutates the tracker's sets.
 private FileAccessTracker trackerOf(const(ToolContext) ctx) @trusted
 {
     return cast(FileAccessTracker) ctx.tracker;
+}
+
+/++
+The think history a context carries. Same confinement as `trackerOf`:
+the loop hands `const ToolContext` down while a step appends history.
++/
+private ThinkingState thinkingOf(const(ToolContext) ctx) @trusted
+{
+    return cast(ThinkingState) ctx.thinking;
+}
+
+/// The todo list a context carries; same confinement as `thinkingOf`.
+private TodoState todoOf(const(ToolContext) ctx) @trusted
+{
+    return cast(TodoState) ctx.todo;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -2087,6 +2108,48 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
         "context_lines": intProp(
             "Surrounding lines to show before and after each match.", 0, 0),
     ], ["pattern"]));
+    list ~= functionTool("think",
+        "Private scratchpad for planning, debugging, or weighing alternatives. "
+            ~ "Use before complex actions.",
+        params([
+        "thought": strProp("Your current thinking step. Max 10000 characters."),
+        "thought_number": intProp(
+            "Current step number (1-based). Optional — auto-increments if omitted.",
+            noBound, 1),
+        "total_thoughts": intProp(
+            "Estimated total steps needed. Optional — defaults to 3 on first call, "
+                ~ "then carries forward.", noBound, 1),
+        "next_thought_needed": boolProp(
+            "true if you need more thinking steps, false when done. "
+                ~ "Optional — defaults to true.", true),
+        "mode": strProp(
+            "Type of thought. 'new' (default): normal thinking step. "
+                ~ "'revision': correct a previous thought (set revises_thought). "
+                ~ "'branch': explore an alternative (set branch_from_thought + branch_id).",
+            ["new", "revision", "branch"]),
+        "revises_thought": intProp(
+            "Which thought number is being revised. Used with mode=\"revision\".",
+            noBound, 1),
+        "branch_from_thought": intProp(
+            "Thought number to branch from. Used with mode=\"branch\", together "
+                ~ "with branch_id.", noBound, 1),
+        "branch_id": strProp(
+            "Label for the branch (e.g. 'approach-b'). Used with mode=\"branch\", "
+                ~ "together with branch_from_thought. Max 50 characters."),
+    ], ["thought"]));
+    list ~= functionTool("todo",
+        "Persistent checklist for multi-step work. Add items as discovered, "
+            ~ "mark done as completed. Survives context compaction.",
+        params([
+        "action": strProp(
+            "add: Add a new task (duplicate tasks are ignored). "
+                ~ "done: Mark a task as completed (no-op if already done). "
+                ~ "remove: Remove a task entirely. "
+                ~ "clear: Remove all tasks and start fresh. "
+                ~ "list: Return the current list (no other params needed).",
+            ["add", "clear", "done", "list", "remove"]),
+        "tasks": tasksProp(),
+    ], ["action"]));
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -2099,6 +2162,27 @@ The use_skill schema: the name enum is always set (the machine-readable
 constraint), and the description names the skills when that list stays
 short enough to read, else points at the enum.
 +/
+/// The todo `tasks` property: a single string or an array of strings.
+private JSONValue tasksProp()
+{
+    JSONValue str;
+    str["type"] = "string";
+    JSONValue items;
+    items["type"] = "string";
+    JSONValue array;
+    array["type"] = "array";
+    array["items"] = items;
+    JSONValue oneOf;
+    oneOf.array = [str, array];
+    JSONValue v;
+    v["oneOf"] = oneOf;
+    v["description"] = "For 'add': one or more task descriptions (each max 500 "
+        ~ "chars). For 'done'/'remove': text matching existing tasks (prefix "
+        ~ "match, case-insensitive). Not needed for 'list' or 'clear'. "
+        ~ "Accepts a single string or a list of strings.";
+    return v;
+}
+
 private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 {
     auto names = skillNames(catalog);
@@ -2121,7 +2205,7 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 /// Tool names the loop may receive. Unknown names get this list back.
 enum string[] availableTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
-    "list_files", "grep",
+    "list_files", "grep", "think", "todo",
 ];
 
 /// Alternate names models still emit, mapped to an available tool. They
@@ -2275,6 +2359,16 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
                 return err;
         return grep(pattern, path, ctx, include, caseInsensitive, contextLines);
 
+    case "think":
+        if (ctx.thinking is null)
+            return "error: think tool is not available";
+        return thinkingOf(ctx).process(args);
+
+    case "todo":
+        if (ctx.todo is null)
+            return "error: todo tool is not available";
+        return todoOf(ctx).process(args);
+
     case useSkillToolName:
         string skillName;
         if (auto err = requireStr(args, name, "name", skillName))
@@ -2326,7 +2420,7 @@ version (unittest)
         }
     }
 
-    @("schemas advertise the seven tools")
+    @("schemas advertise the built-in tools")
     unittest
     {
         auto json = parseJSON(toolSchemas().toJSON());
@@ -2413,6 +2507,32 @@ version (unittest)
         // No skills at all: the tool is not advertised and dispatch says so.
         auto empty = ToolContext(dir);
         assert(dispatch("use_skill", a, empty) == "error: unknown skill: 'deploy'");
+    }
+
+    @("think and todo need their session state")
+    unittest
+    {
+        auto bare = ToolContext(tempDir());
+        assert(dispatch("think", jobj(), bare)
+                == "error: think tool is not available");
+        assert(dispatch("todo", jobj(), bare)
+                == "error: todo tool is not available");
+
+        auto ctx = ToolContext(tempDir());
+        ctx.thinking = new ThinkingState;
+        ctx.todo = new TodoState;
+        auto thought = parseJSON(`{"thought":"plan"}`);
+        auto recorded = dispatch("think", thought, ctx);
+        assert(recorded.canFind("history_length"));
+        auto listed = dispatch("todo", parseJSON(`{"action":"list"}`), ctx);
+        assert(listed.canFind("total"));
+        // both advertise in the schema and the unknown-tool list
+        auto names = parseJSON(toolSchemas().toJSON());
+        string[] advertised;
+        foreach (tool; names.array)
+            advertised ~= tool["function"]["name"].str;
+        assert(advertised.canFind("think") && advertised.canFind("todo"));
+        assert(unknownTool("thinkx").canFind("think"));
     }
 
     @("read_file numbers lines, paginates and appends a checksum")

@@ -37,6 +37,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - assistant content sanitizer (`_sanitize_assistant_content` + leaked-head strips) -> `source/sanitize.d` (light head pass always on; full pass behind `--sanitize-thinking` / `sanitize_thinking`)
 - litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/batch-read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`); edit/patch semantics per docs.md
+- `thinking.py` + `todo.py` -> `source/thinking.d` + `source/todo.d` (think scratchpad and todo checklist: per-session state on ToolContext, read-only for the loop guard)
 - CLI flags per the reference binary's `--help` (on PATH): `source/cli.d` (`std.getopt`, `CliError`) + `app.d`; tool caps live on `ToolContext` (`maxOutputBytes`/`maxReadLines`), not module constants; `--version` prints `productName versionString`, kept in step with dub.json at every release
 - REPL interrupt (Ctrl-C/Esc) -> `app.d`: SIGINT handler sets a flag and calls `provider.abortInFlightRequest` (curl retries interrupted reads, so the request socket must be shut down); idle reads fail with EINTR and the line is abandoned
 - `session.py` + SQLite cache -> `source/session.d` (HISTORY.md + continue.md resume + system-prompt assembly done: evidence line, instruction files, file-mode note, date, resume block last; instruction loading done per the reference module (discovery order, whole-file caps, wrappers, --no-instructions); /remember lifecycle deferred) and `source/cache.d` (wired: consulted before each request, on by default,
@@ -53,7 +54,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - `mcp_client` -> `source/mcp.d` (stdio and streamable-HTTP transports done: config gate, handshake, namespaced calls, `.mbaete/mcp.json` + `--mcp-config`, spill-to-file, roots, schema flattening; `sse` declared but skipped at connect)
 - `skills.py` (SKILL.md progressive disclosure) -> `source/skills.d`: discovery precedence, system-prompt catalog, `use_skill`, `$name` mentions, `--no-skills`/`--skills-dir` done; `skills_cli.py` installer and metaskills deferred
 - `tracker.py` (read-before-write guard) -> `source/tracker.d`: `FileAccessTracker` records reads/writes and refuses an overwrite of an unread file, wired into read_file/read_multiple_files/write_file/edit_file/delete_file with `--no-read-guard`/`no_read_guard`; batch reads stage per file and fold in through `absorb` only when the section is emitted
-- Deferred tools: outline, think, todo, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), trash fcntl locks (single-threaded REPL for now)
+- Deferred tools: outline, snapshot, fetch_url, view_image, command tools (run_command/run_shell_command/run_python), trash fcntl locks (single-threaded REPL for now)
 
 ## Conventions
 - No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.
