@@ -1,6 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.tools;
 
+import openai : ChatMessage;
 import std.algorithm : any, sort;
 import std.array : join, replace, split;
 import std.conv : to;
@@ -26,6 +27,7 @@ import mbaete.fetch : fetchTool;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.outline : maxOutlineFiles, outlineTool;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
+import mbaete.snapshot : SnapshotState;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
 import mbaete.tracker : FileAccessTracker;
@@ -89,6 +91,10 @@ struct ToolContext
     ThinkingState thinking;
     /// todo checklist; same lifecycle as thinking.
     TodoState todo;
+    /// Snapshot checkpoint state; created with every session.
+    SnapshotState snapshot;
+    /// Box around the session's message array: a restore splices it in place.
+    ChatMessage[]* messagesBox;
 }
 
 /++
@@ -123,6 +129,25 @@ private ThinkingState thinkingOf(const(ToolContext) ctx) @trusted
 private TodoState todoOf(const(ToolContext) ctx) @trusted
 {
     return cast(TodoState) ctx.todo;
+}
+
+/++
+The session's message array as a box; same confinement as `mcpClientOf`:
+the loop hands a const context down while a restore splices in place.
++/
+private ChatMessage[]* messagesBoxOf(const(ToolContext) ctx) @trusted
+{
+    return cast(ChatMessage[]*) ctx.messagesBox;
+}
+
+/++
+The snapshot state a context carries. Public because the loop touches it
+directly (dirty marking after each executed call, prompt injection per
+turn); the const cast is confined here, as in `thinkingOf`.
++/
+SnapshotState snapshotOf(const(ToolContext) ctx) @trusted
+{
+    return cast(SnapshotState) ctx.snapshot;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -2181,6 +2206,26 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
         "timeout": intProp(
             "Request timeout in seconds (1-120, default 30).", noBound, 1, 120),
     ], ["url"]));
+    list ~= functionTool("snapshot",
+        "Collapse prior exploration turns into a compact summary to free "
+            ~ "context. save sets a checkpoint; restore replaces the turns since "
+            ~ "with your summary.",
+        params([
+        "action": strProp(
+            "save: Set an explicit checkpoint (requires label). "
+                ~ "restore: Collapse turns since checkpoint into summary. "
+                ~ "cancel: Clear explicit checkpoint. "
+                ~ "status: Report current state.",
+            ["save", "restore", "cancel", "status"]),
+        "label": strProp("Label for save checkpoint (max 100 chars). Required for save."),
+        "summary": strProp(
+            "Summary to replace the collapsed turns (max 4000 chars). "
+                ~ "Required for restore. Include file paths, function names, "
+                ~ "line numbers, and key decisions."),
+        "force": boolProp(
+            "Override dirty scope protection. Use when the scope contains writes/commands "
+                ~ "and you're confident the summary captures them. Default false.", false),
+    ], ["action"]));
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -2254,6 +2299,7 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 enum string[] availableTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
     "list_files", "grep", "think", "todo", "outline", "fetch_url",
+    "snapshot",
 ];
 
 /// Alternate names models still emit, mapped to an available tool. They
@@ -2425,6 +2471,11 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
 
     case "fetch_url":
         return fetchTool(args, ctx);
+
+    case "snapshot":
+        if (ctx.snapshot is null)
+            return "error: snapshot tool is not available";
+        return snapshotOf(ctx).process(args, messagesBoxOf(ctx), toolCallId);
 
     case useSkillToolName:
         string skillName;

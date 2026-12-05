@@ -19,6 +19,7 @@ import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
+import mbaete.snapshot : SnapshotState;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
     taskFromInput, versionString;
@@ -34,6 +35,7 @@ import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ToolContext, dispatch, expandTilde, realPathOf,
+    snapshotOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
     escapeKey, header, interruptedLine, isTerminal, prompt, promptEcho, turnRule;
@@ -254,6 +256,10 @@ int main(string[] args)
     auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode,
         instructions, formatSkillCatalog(skills));
     ChatMessage[] messages = [systemChatMessage(systemText)];
+    // Snapshot keeps its checkpoint state outside the history; the box lets
+    // a restore splice this array in place through dispatch.
+    ctx.snapshot = new SnapshotState;
+    ctx.messagesBox = boxAddressOf(messages);
 
     if (task !is null)
         return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
@@ -434,6 +440,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             debug stderr.writeln("[debug] interrupt stops the turn");
             throw new Exception("interrupted");
         }
+        injectSnapshotHistory(messages, snapshotOf(ctx));
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
                 contextBudget / bytesPerToken, view.color));
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
@@ -465,6 +472,8 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             view.toolCall(call.name, call.arguments);
             auto elapsed = StopWatch(AutoStart.yes);
             auto result = verdict.suppress ? verdict.reason : runTool(call, ctx);
+            if (!verdict.suppress && ctx.snapshot !is null)
+                snapshotOf(ctx).markDirty(call.name);
             view.toolResult(call.name, elapsed.peek, result);
             messages ~= toolChatMessage(call.name, result, call.id);
         }
@@ -507,6 +516,36 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
                 e.status));
         return provider.chat(smaller.messages, schemas);
     }
+}
+
+/++
+Address of a stack local for boxing into the context. The cast is
+confined here: -preview=safer rejects the escape statically, and the
+pointer stays valid because the owner's frame outlives every call that
+reads it.
++/
+private ChatMessage[]* boxAddressOf(ref ChatMessage[] m) @trusted
+{
+    return cast(ChatMessage[]*) &m;
+}
+
+/++
+Render snapshot history into the system message each turn, stripping any
+prior injection first so repeated turns and queued input never stack it.
++/
+private void injectSnapshotHistory(ref ChatMessage[] messages, SnapshotState snap)
+{
+    if (snap is null || !messages.length || messages[0].role != "system")
+        return;
+    auto injection = snap.injectIntoPrompt();
+    auto base = messages[0].getAllTextContent();
+    const marker = "\n\n" ~ SnapshotState.historySentinel;
+    auto at = base.indexOf(marker);
+    if (at >= 0)
+        base = base[0 .. at];
+    if (!injection.length && at < 0)
+        return; // nothing to add and no stale injection to strip
+    messages[0].content = ChatMessageContent(base ~ (injection.length ? marker ~ injection : ""));
 }
 
 /// Dispatch one call. Malformed argument JSON becomes an error result the

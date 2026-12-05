@@ -4,6 +4,14 @@
 
 Added:
 
+- `snapshot`: proactive context collapse — `save` sets an explicit
+  checkpoint and `restore` replaces every turn since it (or since the
+  newest user message / prior restore boundary) with a compact summary
+  message, reporting turns collapsed and tokens saved. Any non-read-only
+  tool dirties the scope and restore is refused unless forced; completed
+  restores accumulate in history that is injected into the system prompt
+  every turn, so summaries survive even when older turns are pruned from
+  the request.
 - `fetch_url`: GET an http(s) URL as markdown, text or html. Every hop
   of a redirect (at most 10) is validated before it is requested —
   scheme, hostname, and every address the host resolves to, with only
