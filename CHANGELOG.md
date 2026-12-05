@@ -4,6 +4,11 @@
 
 Added:
 
+- `outline`: declarations with line numbers and no bodies, for a single
+  file, a directory survey (entry points first, lockfiles and dotfiles
+  and build dirs skipped, 20-file cap) or a batch that shares
+  `read_multiple_files`' section envelope and byte budget. Nesting
+  clamps to 1-3 and defaults to 2 for files, 1 for surveys.
 - Two session-state tools: `think` records numbered scratchpad steps
   with revisions and branches — the mode is inferred from stray
   fields, a bad reference gets a corrected hint with the valid

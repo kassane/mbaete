@@ -23,6 +23,7 @@ import std.utf : validate;
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.mcp : McpClient, mcpToolPrefix;
+import mbaete.outline : maxOutlineFiles, outlineTool;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
@@ -1775,7 +1776,7 @@ string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
 // ---------- arguments ----------
 
 /// Key lookup: null when the key is absent (or args is not an object).
-private const(JSONValue)* argOf(const(JSONValue) args, const(string) key)
+const(JSONValue)* argOf(const(JSONValue) args, const(string) key)
 {
     if (args.type != JSONType.object)
         return null;
@@ -1827,7 +1828,7 @@ private string coerceInt(const(JSONValue) v, const(string) name, ref long value)
 
 /// Optional integer argument; an absent key keeps value untouched, a
 /// present one (null included) must coerce.
-private string coerceIntArg(const(JSONValue) args, const(string) key,
+string coerceIntArg(const(JSONValue) args, const(string) key,
     const(string) name, ref long value)
 {
     auto v = argOf(args, key);
@@ -1955,7 +1956,8 @@ private JSONValue strProp(const(string) description, const(string)[] allowed = n
     return v;
 }
 
-private JSONValue intProp(const(string) description, long def = noBound, long min = noBound)
+private JSONValue intProp(const(string) description, long def = noBound,
+    long min = noBound, long max = noBound)
 {
     JSONValue v;
     v["type"] = "integer";
@@ -1964,6 +1966,8 @@ private JSONValue intProp(const(string) description, long def = noBound, long mi
         v["default"] = def;
     if (min != noBound)
         v["minimum"] = min;
+    if (max != noBound)
+        v["maximum"] = max;
     return v;
 }
 
@@ -1983,15 +1987,14 @@ private JSONValue params(JSONValue[string] properties, const(string)[] required)
     JSONValue props;
     props.object = properties;
     v["properties"] = props;
-    if (required.length)
-    {
-        JSONValue[] items;
-        foreach (r; required)
-            items ~= JSONValue(r);
-        JSONValue req;
-        req.array = items;
-        v["required"] = req;
-    }
+    // Always present, even when empty: every advertised schema carries
+    // the key, so a consumer can read it without probing.
+    JSONValue[] items;
+    foreach (r; required)
+        items ~= JSONValue(r);
+    JSONValue req;
+    req.array = items;
+    v["required"] = req;
     return v;
 }
 
@@ -2151,6 +2154,21 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
             ["add", "clear", "done", "list", "remove"]),
         "tasks": tasksProp(),
     ], ["action"]));
+    list ~= functionTool("outline",
+        "Show classes, functions, and top-level declarations with line "
+            ~ "numbers (no bodies). Survey code before reading specific sections. "
+            ~ "Pass file_path for one file or directory, or files for a batch.",
+        params([
+        "file_path": strProp(
+            "Path to a file or directory to outline. A directory produces a "
+                ~ "shallow survey of its source files."),
+        "depth": intProp(
+            "Nesting depth: 1=top-level only, 2=classes+methods, "
+                ~ "3=nested functions/classes. When omitted, defaults to 2 for "
+                ~ "files and 1 for directory surveys. In batch mode, acts as the "
+                ~ "default for entries without a per-entry depth.", noBound, 1, 3),
+        "files": outlineFilesProp(),
+    ], null));
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -2158,11 +2176,23 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
     return result;
 }
 
-/++
-The use_skill schema: the name enum is always set (the machine-readable
-constraint), and the description names the skills when that list stays
-short enough to read, else points at the enum.
-+/
+/// The outline `files` property: one {file_path, depth?} object per entry.
+private JSONValue outlineFilesProp()
+{
+    JSONValue item = params([
+        "file_path": strProp("Path to a file or directory to outline."),
+        "depth": intProp("Per-file nesting depth override.", noBound, 1, 3),
+    ], ["file_path"]);
+    JSONValue v;
+    v["type"] = "array";
+    v["description"] = format(
+        "List of files or directories to outline (batch mode, max %s).",
+        maxOutlineFiles);
+    v["items"] = item;
+    v["maxItems"] = JSONValue(maxOutlineFiles);
+    return v;
+}
+
 /// The todo `tasks` property: a single string or an array of strings.
 private JSONValue tasksProp()
 {
@@ -2184,6 +2214,11 @@ private JSONValue tasksProp()
     return v;
 }
 
+/++
+The use_skill schema: the name enum is always set (the machine-readable
+constraint), and the description names the skills when that list stays
+short enough to read, else points at the enum.
++/
 private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 {
     auto names = skillNames(catalog);
@@ -2206,7 +2241,7 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 /// Tool names the loop may receive. Unknown names get this list back.
 enum string[] availableTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
-    "list_files", "grep", "think", "todo",
+    "list_files", "grep", "think", "todo", "outline",
 ];
 
 /// Alternate names models still emit, mapped to an available tool. They
@@ -2229,6 +2264,9 @@ private string aliasTarget(const(string) name)
         return "read_multiple_files";
     case "file_edit":
         return "edit_file";
+    case "code_outline":
+    case "file_outline":
+        return "outline";
     default:
         return null;
     }
@@ -2369,6 +2407,9 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         if (ctx.todo is null)
             return "error: todo tool is not available";
         return todoOf(ctx).process(args);
+
+    case "outline":
+        return outlineTool(args, ctx);
 
     case useSkillToolName:
         string skillName;
