@@ -22,6 +22,7 @@ import std.string : indexOf, lastIndexOf, startsWith, strip, toLower;
 import std.utf : validate;
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
+import mbaete.fetch : fetchTool;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.outline : maxOutlineFiles, outlineTool;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
@@ -2169,6 +2170,17 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
                 ~ "default for entries without a per-entry depth.", noBound, 1, 3),
         "files": outlineFilesProp(),
     ], null));
+    list ~= functionTool("fetch_url",
+        "GET an HTTP/HTTPS URL, returned as markdown, text, or html.",
+        params([
+        "url": strProp("The URL to fetch (must start with http:// or https://)."),
+        "format": strProp(
+            "Output format. 'markdown' converts HTML to readable markdown (default). "
+                ~ "'text' extracts plain text. 'html' returns raw HTML.",
+            ["markdown", "text", "html"]),
+        "timeout": intProp(
+            "Request timeout in seconds (1-120, default 30).", noBound, 1, 120),
+    ], ["url"]));
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -2241,7 +2253,7 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 /// Tool names the loop may receive. Unknown names get this list back.
 enum string[] availableTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
-    "list_files", "grep", "think", "todo", "outline",
+    "list_files", "grep", "think", "todo", "outline", "fetch_url",
 ];
 
 /// Alternate names models still emit, mapped to an available tool. They
@@ -2410,6 +2422,9 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
 
     case "outline":
         return outlineTool(args, ctx);
+
+    case "fetch_url":
+        return fetchTool(args, ctx);
 
     case useSkillToolName:
         string skillName;

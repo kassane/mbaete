@@ -4,6 +4,19 @@
 
 Added:
 
+- `fetch_url`: GET an http(s) URL as markdown, text or html. Every hop
+  of a redirect (at most 10) is validated before it is requested —
+  scheme, hostname, and every address the host resolves to, with only
+  the loopback a localhost name asks for allowed through — so a public
+  page cannot bounce the walk inside the network. The body is capped at
+  5MB, sniffed for binary content (media type, then null bytes), decoded
+  through the declared charset, utf-8 and finally latin-1, and spilled to
+  the runtime directory when it outgrows the output budget; every answer
+  carries the untrusted-content header with the URL as its origin.
+  HTML is stripped to readable text by a hand-rolled extractor (scripts,
+  styles and svg dropped, block tags to line breaks, entities decoded);
+  asking for markdown of an HTML page returns that text under a one-line
+  note, since there is no markdown renderer here.
 - `outline`: declarations with line numbers and no bodies, for a single
   file, a directory survey (entry points first, lockfiles and dotfiles
   and build dirs skipped, 20-file cap) or a batch that shares
@@ -30,6 +43,11 @@ Added:
 
 Changed:
 
+- REPL input typed while the model was working no longer locks the
+  line: at the next prompt a half-typed fragment (the stale `/` or
+  `tab` that used to sit un-eradible until Ctrl-C) is dropped with the
+  driver's queue, while a whole line typed mid-turn is still asked as
+  the next question.
 - Error handling around the edges: a session transcript or resume file
   that will not write is reported on stderr instead of taking down a run
   that already has its answer; a config file that does not parse names

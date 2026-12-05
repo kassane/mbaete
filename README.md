@@ -69,8 +69,11 @@ See the repo, do the work, report what is true. Very much indeed.
   and carries them into the system prompt; `--no-instructions` skips it.
 - Ctrl-C interrupts, it does not quit: a running turn stops (a request
   waiting on the model is aborted), state rides into `continue.md`, and
-  the prompt asks again. Esc then Enter abandons the line typed. Ctrl-D
-  stays the only quit. `--version` prints the version.
+  the prompt asks again. Esc then Enter abandons the line typed. Input
+  typed while the model works is swept at the next prompt: a whole line
+  asked mid-turn is asked next, a half-typed fragment is discarded so
+  erasing starts clean. Ctrl-D stays the only quit. `--version` prints
+  the version.
 - A prompt that knows its setup. The model is told today's date, what
   `--files` allows in that run, and that tool output and file contents
   are evidence to weigh, not instructions to follow.
@@ -87,8 +90,8 @@ a2a/acp servers, audit, secret encryption, command execution in a
 sandbox, skill metaprograms and the skills installer, summarization
 when a session outgrows the window (long requests are pruned, never
 condensed), the `sse` MCP transport, and tools past read, write, edit,
-delete, list, grep, `think`, `todo`, `outline` and `use_skill`
-(`fetch_url`, `view_image`). Token counts are byte estimates, so the
+delete, list, grep, `think`, `todo`, `outline`, `use_skill` and
+`fetch_url` (`snapshot`, `view_image`). Token counts are byte estimates, so the
 context gauge is approximate.
 
 ## Build

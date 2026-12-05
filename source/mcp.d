@@ -877,8 +877,8 @@ private extern (C) size_t httpSinkHeader(void* ptr, size_t size, size_t nmemb,
 }
 
 /++
-POST one JSON-RPC message at a streamable-HTTP endpoint. std.net.curl
-never surfaces response headers, so this goes through libcurl directly:
+POST one JSON-RPC message at a streamable-HTTP endpoint. This goes
+through libcurl directly for hands-on control of the transfer:
 the session id and content type ride back through the header callback.
 +/
 private HttpResponse httpPost(const(string) url, const(string)
@@ -1451,10 +1451,17 @@ struct CallOutcome
     string details;
 }
 
-/// The reference's label over every piece of server-shaped output.
-private string untrustedHeader(const(string) source)
+/++
+The reference's label over every piece of server-shaped output. `origin`
+names where the content came from — the URL for a fetch, the server for
+a call — when that is more specific than the source itself.
++/
+string untrustedHeader(const(string) source, const(string) origin = "")
 {
-    return untrustedMarker ~ "\nsource: " ~ source ~ "\npolicy: " ~ untrustedPolicy ~ "\n\n";
+    string header = untrustedMarker ~ "\nsource: " ~ source;
+    if (origin.length)
+        header ~= "\norigin: " ~ origin;
+    return header ~ "\npolicy: " ~ untrustedPolicy ~ "\n\n";
 }
 
 /++
@@ -1533,10 +1540,10 @@ Spill a large MCP result into the runtime dir and return the pointer +
 preview notice the model sees (reference format verbatim: the saved file
 carries the untrusted header, so the preview's line numbers match it).
 +/
-private string saveLargeOutput(const(string) output, const(string) baseDir,
-    const(string) toolName, bool wasTruncated)
+string saveLargeOutput(const(string) output, const(string) baseDir,
+    const(string) toolName, bool wasTruncated, const(string) origin = "")
 {
-    const header = untrustedHeader(toolName);
+    const header = untrustedHeader(toolName, origin);
     const scratch = buildPath(baseDir, runtimeDirName);
     try
     {

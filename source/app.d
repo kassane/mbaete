@@ -7,8 +7,11 @@ import std.json : JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
 
-import core.stdc.errno : EINTR;
+import core.stdc.errno : EINTR, errno;
+import core.sys.posix.fcntl : F_GETFL, F_SETFL, O_NONBLOCK, fcntl;
 import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
+import core.sys.posix.termios : TCIFLUSH, tcflush;
+import core.sys.posix.unistd : STDIN_FILENO, read;
 import std.file : getcwd;
 import std.path : buildPath;
 import std.string : strip;
@@ -51,6 +54,46 @@ extern (C) private void interruptHandler(int)
 {
     interruptRequested = true;
     abortInFlightRequest();
+}
+
+/++ Input the driver queued while no one was reading — typed during a
+turn or the banner. A complete line is a question the user meant to ask
+and is kept for the next prompt; a partial line is stale echo from the
+middle of the output and would only steal the first erases at the fresh
+prompt, so the queue is told to drop it.
++/
+private void drainQueuedInput(ref string[] pending, ref bool atEof)
+{
+    const saved = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (saved < 0 || fcntl(STDIN_FILENO, F_SETFL, saved | O_NONBLOCK) < 0)
+        return; // the mode cannot be borrowed: leave the queue alone
+    scope (exit)
+        fcntl(STDIN_FILENO, F_SETFL, saved);
+
+    auto buffer = new char[512]; // heap: the pointer leaves this scope
+    while (true)
+    {
+        const got = read(STDIN_FILENO, &buffer[0], buffer.length);
+        if (got > 0)
+        {
+            // A canonical read hands back one whole line; Ctrl-D can
+            // cut one short, and what it hands back is a line too.
+            auto line = buffer[0 .. got];
+            if (line.length && line[$ - 1] == '\n')
+                line = line[0 .. $ - 1];
+            pending ~= line.idup;
+            continue;
+        }
+        if (got == 0)
+        {
+            atEof = true;
+            break;
+        }
+        if (errno == EINTR)
+            continue;
+        break; // EAGAIN: nothing complete is waiting
+    }
+    tcflush(STDIN_FILENO, TCIFLUSH); // the partial line, if any
 }
 
 int main(string[] args)
@@ -223,6 +266,8 @@ int main(string[] args)
     // the only exit; an empty line just asks again.
     const interactive = stdinIsTty();
     const echoedOnStdout = interactive && isTerminal(stdout);
+    string[] pendingInput; // complete lines typed while the model worked
+    bool queuedEof;        // Ctrl-D arrived among them
     if (interactive)
     {
         sigaction_t act;
@@ -233,12 +278,23 @@ int main(string[] args)
     {
         if (interactive)
         {
+            drainQueuedInput(pendingInput, queuedEof);
             chrome.write(prompt(colorFor(chrome)));
             chrome.flush();
         }
         string line;
         try
-            line = readln();
+        {
+            if (pendingInput.length)
+            {
+                line = pendingInput[0];
+                pendingInput = pendingInput[1 .. $];
+            }
+            else if (queuedEof)
+                line = null; // Ctrl-D while busy: the session ends
+            else
+                line = readln();
+        }
         catch (StdioException e)
         {
             // An interrupted read leaves stdin's error flag set, and a
@@ -463,7 +519,7 @@ private string runTool(const ToolCall call, const ToolContext ctx)
 
 version (Posix)
 {
-    import core.sys.posix.unistd : STDIN_FILENO, isatty;
+    import core.sys.posix.unistd : isatty; // STDIN_FILENO comes in above
 
     /// Piped stdin means "the task comes from it"; a terminal means REPL.
     private bool stdinIsTty()
