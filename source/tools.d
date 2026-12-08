@@ -21,6 +21,8 @@ import std.regex : Regex, matchFirst, regex;
 import std.stdio : File, KeepTerminator;
 import std.string : indexOf, lastIndexOf, startsWith, strip, toLower;
 import std.utf : validate;
+import mbaete.command : defaultTimeout, maxTimeout, runCommandCall,
+    runCommandToolName, runPythonCall, runPythonToolName, runShellToolName;
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.fetch : fetchTool;
@@ -95,6 +97,13 @@ struct ToolContext
     SnapshotState snapshot;
     /// Box around the session's message array: a restore splices it in place.
     ChatMessage[]* messagesBox;
+    /// Command mode: anything runs when true, only the names in
+    /// `resolvedCommands` when false, and nothing at all when that is empty.
+    bool commandsUnrestricted;
+    /// Shell strings allowed; the full mode sets it, the whitelist does not.
+    bool shellAllowed;
+    /// Whitelist mode: command name -> absolute path, resolved at startup.
+    string[string] resolvedCommands;
 }
 
 /++
@@ -296,7 +305,7 @@ string realPathOf(const(string) path)
 }
 
 /// Path containment at a component boundary: "/baseball" is not inside "/base".
-private bool within(const(string) path, const(string) root)
+bool within(const(string) path, const(string) root)
 {
     if (path == root)
         return true;
@@ -469,7 +478,7 @@ private string runtimeFile(const(string) baseDir, const(string) rel)
     return realPathOf(buildPath(realPathOf(baseDir), runtimeDirName, rel));
 }
 
-private bool isTruthy(const(JSONValue) v)
+bool isTruthy(const(JSONValue) v)
 {
     final switch (v.type)
     {
@@ -1919,13 +1928,13 @@ private string parseReadRequest(const(JSONValue) args, const(ToolContext) ctx,
 
 /// Text for a missing required argument: the KeyError the calling loop
 /// would otherwise wrap, byte for byte.
-private string missingArg(const(string) name, const(string) key)
+string missingArg(const(string) name, const(string) key)
 {
     return format("error: tool '%s' raised KeyError: '%s'", name, key);
 }
 
 /// Text for a required argument of the wrong JSON type.
-private string typeErr(const(string) name, const(string) key, const(string) expected)
+string typeErr(const(string) name, const(string) key, const(string) expected)
 {
     return format("error: tool '%s' raised TypeError: '%s' must be %s", name, key, expected);
 }
@@ -2057,16 +2066,97 @@ private JSONValue functionTool(const(string) name, const(string) description, JS
     return t;
 }
 
+// The command tools' schema text, from the shared timeout and background
+// descriptions the three of them quote.
+private enum timeoutDescription = "Timeout in seconds (1-" ~ to!string(maxTimeout)
+    ~ "). Defaults to " ~ to!string(defaultTimeout) ~ ".";
+private enum commandTimeoutDescription = timeoutDescription ~ " The command is killed "
+    ~ "when the timeout expires. For a long job that exits on its own, set a "
+    ~ "timeout that covers it and wait in one call instead of polling.";
+private enum backgroundDescription = "If true, launch the command detached and return "
+    ~ "immediately with the PID and a log file path. stdout and stderr are "
+    ~ "appended to the log; the tool does not wait for the process to exit. "
+    ~ "Use this for servers, watchers, and other processes that do not exit "
+    ~ "on their own.";
+private enum shellCommandDescription = "Run a shell command string and return its "
+    ~ "output. Supports pipes, redirects, &&, and other shell syntax.";
+private enum shellCommandPropText = "Shell command string. Supports pipes, redirects, "
+    ~ "&& chains, and other shell syntax.";
+private enum pythonToolDescription = "Run a Python snippet and return its captured "
+    ~ "output. The code is handed straight to a fresh `python -c` subprocess "
+    ~ "running in the workspace directory, with no shell in between, so there "
+    ~ "is nothing to quote or escape. Prefer this over invoking python through "
+    ~ "run_command or run_shell_command when you just want to evaluate a "
+    ~ "piece of Python.";
+private enum pythonCodePropText = "Python source to execute. Passed verbatim to the "
+    ~ "interpreter as the argument to `-c`.";
+
+/// run_command's description follows the mode: the shell-on text points at
+/// the shell tool, the shell-off text refuses shell syntax, and a whitelist
+/// names the commands it allows.
+private string runCommandDescription(bool unrestricted, bool shellAllowed,
+    const(string[string]) resolvedCommands)
+{
+    if (unrestricted)
+    {
+        return shellAllowed
+            ? "Run a command as an array of strings and return its output. "
+                ~ "Use this for direct executable calls without shell syntax. "
+                ~ "For pipes, redirects, or &&, use run_shell_command."
+            : "Run a command as an array of strings and return its output. "
+                ~ "Each argument must be a separate element in the array. "
+                ~ "Shell syntax (pipes, redirects, &&) is not supported.";
+    }
+    string[] allowed;
+    foreach (const name; resolvedCommands.keys)
+        allowed ~= name;
+    sort(allowed);
+    return format(
+        "Run a command and return its output. Allowed commands: %s.",
+        join(allowed, ", "));
+}
+
+/// The argv shape run_command asks for: a string array, never a string.
+private JSONValue argvCommandProp()
+{
+    JSONValue items;
+    items["type"] = "string";
+    JSONValue v;
+    v["type"] = "array";
+    v["items"] = items;
+    v["description"] =
+        "Command as an array of strings (NOT a single string). "
+        ~ `Each argument is a separate element. Correct: ["ls", "-la", "src/"]. `
+        ~ `Wrong: "ls -la src/". If the user gives an exact command, keep `
+        ~ "the same argv; do not add flags, reorder arguments, or substitute "
+        ~ "a different runner unless the exact command fails.";
+    return v;
+}
+
+/// The command, timeout and background parameters the command tools share.
+private JSONValue commandParams(JSONValue commandProp)
+{
+    return params([
+        "command": commandProp,
+        "timeout": intProp(commandTimeoutDescription, defaultTimeout, 1,
+            maxTimeout),
+        "background": boolProp(backgroundDescription, false),
+    ], ["command"]);
+}
+
 /++
 Function schemas for the advertised tools, in the shape every
 OpenAI-compatible endpoint accepts. The loop attaches the result to its
 request as `"tools": toolSchemas()`. `readLimit` mirrors the
 configured read_file default so the advertised schema matches the cap.
 `use_skill` joins the list only when a catalog was discovered, so a
-run without skills never advertises a tool it cannot serve.
+run without skills never advertises a tool it cannot serve. The command
+tools follow the mode: run_command when anything can run, the shell and
+interpreter tools only in the unrestricted mode that can serve them.
 +/
 JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
-    const(SkillInfo[string]) catalog = null)
+    const(SkillInfo[string]) catalog = null, bool commandsUnrestricted = false,
+    bool shellAllowed = false, const(string[string]) resolvedCommands = null)
 {
     JSONValue[] list;
     list ~= functionTool("read_file",
@@ -2226,6 +2316,22 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
             "Override dirty scope protection. Use when the scope contains writes/commands "
                 ~ "and you're confident the summary captures them. Default false.", false),
     ], ["action"]));
+    if (commandsUnrestricted || resolvedCommands.length != 0)
+    {
+        list ~= functionTool(runCommandToolName, runCommandDescription(
+                commandsUnrestricted, shellAllowed, resolvedCommands),
+            commandParams(argvCommandProp()));
+        if (commandsUnrestricted && shellAllowed)
+            list ~= functionTool(runShellToolName, shellCommandDescription,
+                commandParams(strProp(shellCommandPropText)));
+        if (commandsUnrestricted)
+            list ~= functionTool(runPythonToolName, pythonToolDescription,
+                params([
+                "code": strProp(pythonCodePropText),
+                "timeout": intProp(timeoutDescription, defaultTimeout, 1,
+                    maxTimeout),
+            ], ["code"]));
+    }
     if (catalog !is null && catalog.length)
         list ~= useSkillTool(catalog);
     JSONValue result;
@@ -2295,12 +2401,28 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 
 // ---------- dispatch ----------
 
-/// Tool names the loop may receive. Unknown names get this list back.
-enum string[] availableTools = [
+/// Why a command tool is not on the session: the two modes that hide it.
+enum shellGateError = "error: run_shell_command is not available in this "
+    ~ "session. Use run_command with an array of strings, or enable "
+    ~ "--commands all.";
+enum pythonGateError = "error: run_python tool is not available in this "
+    ~ "session. Enable --commands all (or --yolo) to allow arbitrary code "
+    ~ "execution.";
+
+/// Tools every configuration serves, and the schemas always advertise.
+enum string[] baseTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
     "list_files", "grep", "think", "todo", "outline", "fetch_url",
     "snapshot",
 ];
+
+/++
+Tool names the loop may receive; unknown names get this list back. The
+command tools stay on it in every mode because dispatch gates them with
+a "not available" answer rather than calling them unknown, and the shell
+tool joins only where it can run.
++/
+enum string[] availableTools = baseTools ~ ["run_command", "run_python"];
 
 /// Alternate names models still emit, mapped to an available tool. They
 /// produce a "did you mean" error rather than dispatching.
@@ -2325,21 +2447,41 @@ private string aliasTarget(const(string) name)
     case "code_outline":
     case "file_outline":
         return "outline";
+    case "execute_command":
+    case "terminal":
+        return "run_command";
+    case "python":
+    case "execute_python":
+        return "run_python";
+    case "execute_shell_command":
+    case "shell_command":
+    case "shell":
+    case "bash":
+        return runShellToolName;
     default:
         return null;
     }
 }
 
-private string unknownTool(const(string) name)
+private string unknownTool(const(string) name, bool shellAllowed)
 {
     auto suggestion = aliasTarget(name);
     if (suggestion !is null)
+    {
+        // The shell tool is not advertised everywhere, so pointing at it
+        // would send the model to a gate it cannot pass.
+        if (suggestion == runShellToolName && !shellAllowed)
+            suggestion = "run_command";
         return format(
             "error: tool '%s' raised KeyError: Unknown tool: '%s'. Did you mean '%s'?",
             name, name, suggestion);
+    }
+    string[] names = availableTools.dup;
+    if (shellAllowed)
+        names ~= runShellToolName;
     return format(
         "error: tool '%s' raised KeyError: Unknown tool: '%s'. Available tools: %s",
-        name, name, join(availableTools, ", "));
+        name, name, join(names, ", "));
 }
 
 /++
@@ -2477,6 +2619,19 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
             return "error: snapshot tool is not available";
         return snapshotOf(ctx).process(args, messagesBoxOf(ctx), toolCallId);
 
+    case runCommandToolName:
+    case runShellToolName:
+        // The gate comes before the arguments, as in the reference: a
+        // shell call is refused even when its command is missing.
+        if (name == runShellToolName && !ctx.shellAllowed)
+            return shellGateError;
+        return runCommandCall(name, args, ctx);
+
+    case "run_python":
+        if (!ctx.commandsUnrestricted)
+            return pythonGateError;
+        return runPythonCall(args, ctx);
+
     case useSkillToolName:
         string skillName;
         if (auto err = requireStr(args, name, "name", skillName))
@@ -2484,7 +2639,7 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         return activateSkill(skillName, ctx.skills);
 
     default:
-        return unknownTool(name);
+        return unknownTool(name, ctx.shellAllowed);
     }
 }
 
@@ -2533,7 +2688,9 @@ version (unittest)
     {
         auto json = parseJSON(toolSchemas().toJSON());
         assert(json.type == JSONType.array);
-        assert(json.array.length == availableTools.length);
+        // The default build discovers no skills and runs no command mode,
+        // so only the unconditional tools are advertised.
+        assert(json.array.length == baseTools.length);
         string[] names;
         foreach (tool; json.array)
         {
@@ -2544,8 +2701,51 @@ version (unittest)
             foreach (req; parameters["required"].array)
                 assert(req.str in parameters["properties"].object);
         }
-        foreach (n; availableTools)
+        foreach (n; baseTools)
             assert(names.canFind(n));
+        foreach (n; names)
+            assert(availableTools.canFind(n));
+    }
+
+    @("command tools follow the command mode")
+    unittest
+    {
+        string[] namesOf(const(JSONValue) json)
+        {
+            string[] names;
+            foreach (tool; json.array)
+                names ~= tool["function"]["name"].str;
+            return names;
+        }
+
+        // Whitelist: run_command only, and the description names the list.
+        string[string] allowed = ["git": "/usr/bin/git", "ls": "/bin/ls"];
+        auto white = parseJSON(toolSchemas(defaultMaxReadLines, null, false,
+                false, allowed).toJSON());
+        assert(namesOf(white) == baseTools ~ ["run_command"]);
+        foreach (tool; white.array)
+            if (tool["function"]["name"].str == "run_command")
+                assert(tool["function"]["description"].str ==
+                    "Run a command and return its output. "
+                    ~ "Allowed commands: git, ls.");
+
+        // Full mode: the argv tool points at the shell tool, which joins it,
+        // and so does the interpreter.
+        auto full = parseJSON(toolSchemas(defaultMaxReadLines, null, true, true)
+                .toJSON());
+        auto fullNames = namesOf(full);
+        assert(fullNames.canFind("run_command"));
+        assert(fullNames.canFind("run_shell_command"));
+        assert(fullNames.canFind("run_python"));
+        foreach (tool; full.array)
+            if (tool["function"]["name"].str == "run_command")
+                assert(tool["function"]["description"].str
+                    .canFind("use run_shell_command"));
+
+        // Disabled: none of the three is advertised.
+        auto off = namesOf(parseJSON(toolSchemas().toJSON()));
+        foreach (n; ["run_command", "run_shell_command", "run_python"])
+            assert(!off.canFind(n));
     }
 
     @("use_skill appears only with a catalog and names the skills")
@@ -2640,7 +2840,11 @@ version (unittest)
         foreach (tool; names.array)
             advertised ~= tool["function"]["name"].str;
         assert(advertised.canFind("think") && advertised.canFind("todo"));
-        assert(unknownTool("thinkx").canFind("think"));
+        assert(unknownTool("thinkx", false).canFind("think"));
+        // a shell alias points at the shell tool only where it can run
+        assert(unknownTool("bash", false).canFind("Did you mean 'run_command'"));
+        assert(unknownTool("bash", true)
+            .canFind("Did you mean 'run_shell_command'"));
     }
 
     @("read_file numbers lines, paginates and appends a checksum")

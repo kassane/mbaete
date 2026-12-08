@@ -84,6 +84,8 @@ enum mcpPreviewBytes = 2048;
 enum outputTtlSeconds = 600;
 /// Name pattern of a spilled result inside the runtime directory.
 enum outputFilePrefix = "cmd_output_";
+/// Notice label for a spill with no tool name of its own (command output).
+enum commandOutputLabel = "Command output";
 enum outputFileSuffix = ".txt";
 /// Inline fallback when the spill write itself fails.
 enum spillFallbackBytes = 10 * 1024;
@@ -1543,7 +1545,25 @@ carries the untrusted header, so the preview's line numbers match it).
 string saveLargeOutput(const(string) output, const(string) baseDir,
     const(string) toolName, bool wasTruncated, const(string) origin = "")
 {
-    const header = untrustedHeader(toolName, origin);
+    bool saved;
+    return saveLargeOutput(output, baseDir, toolName, wasTruncated, origin,
+        saved);
+}
+
+/++
+Same spill, reporting whether the file write landed. An empty `toolName`
+is the command path: no untrusted header (the output is the agent's own
+terminal text, not server content) and the notice labels it "Command
+output". A failed write hands back the capped text with `saved` false, so
+a caller that already printed a status line keeps it.
++/
+string saveLargeOutput(const(string) output, const(string) baseDir,
+    const(string) toolName, bool wasTruncated, const(string) origin,
+    out bool saved)
+{
+    saved = false;
+    const label = toolName.length ? toolName : commandOutputLabel;
+    const header = toolName.length ? untrustedHeader(toolName, origin) : "";
     const scratch = buildPath(baseDir, runtimeDirName);
     try
     {
@@ -1572,7 +1592,7 @@ string saveLargeOutput(const(string) output, const(string) baseDir,
         return capBytes(header ~ output, spillFallbackBytes,
             "\n[output truncated - failed to write temp file]");
     string notice = format("Tool output from %s too large for context (%.1fKB).\n%s: %s\n",
-        toolName, output.length / 1024.0,
+        label, output.length / 1024.0,
         wasTruncated ? "Output (possibly truncated) saved to" : "Full output saved to",
         relPath);
     notice ~= "Use read_file to examine the output (supports offset and limit for pagination).\n\n";
@@ -1583,7 +1603,10 @@ string saveLargeOutput(const(string) output, const(string) baseDir,
             ++headerLines;
     const lastLine = preview.lastLine + headerLines;
     const trimmed = stripNewlines(header);
-    notice ~= "[preview]\n" ~ trimmed ~ "\n" ~ preview.text;
+    notice ~= "[preview]";
+    if (trimmed.length != 0)
+        notice ~= "\n" ~ trimmed;
+    notice ~= "\n" ~ preview.text;
     if (preview.text.length < output.length)
     {
         if (preview.partialLine)
@@ -1596,6 +1619,7 @@ string saveLargeOutput(const(string) output, const(string) baseDir,
                 lastLine, lastLine + 1);
     }
     notice ~= "\n[/preview]";
+    saved = true;
     return notice;
 }
 

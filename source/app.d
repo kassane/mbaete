@@ -2,6 +2,7 @@
 module mbaete.app;
 
 import std.algorithm : canFind;
+import std.array : split;
 import std.format : format;
 import std.json : JSONValue, parseJSON;
 import std.process : environment;
@@ -19,10 +20,11 @@ import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
+import mbaete.command : resolveCommands;
 import mbaete.snapshot : SnapshotState;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
-import mbaete.cli : CliError, CliOptions, helpText, parseCli, productName,
-    taskFromInput, versionString;
+import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
+    parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
@@ -192,7 +194,38 @@ int main(string[] args)
                 ctx.extraReadRoots ~= skill.path;
         ctx.skills = skills;
     }
-    auto schemas = toolSchemas(opts.maxOutputLines, skills);
+    // Command mode: unrestricted runs anything, none refuses everything,
+    // and anything else is a whitelist resolved once, before the first
+    // turn, so a bad name fails the run instead of a call.
+    bool commandsUnrestricted = opts.commands.strip.length == 0
+        || opts.commands == commandsAll;
+    string[string] resolvedCommands;
+    if (!commandsUnrestricted && opts.commands != commandsNone)
+    {
+        string[] names;
+        foreach (const entry; split(opts.commands, ','))
+            if (entry.strip.length)
+                names ~= entry.strip;
+        if (names.length == 0)
+            commandsUnrestricted = true; // "--commands ," names nothing
+        else
+        {
+            try
+                resolvedCommands = resolveCommands(names, ctx.baseDir);
+            catch (Exception e)
+            {
+                stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+                return 1;
+            }
+        }
+    }
+    ctx.commandsUnrestricted = commandsUnrestricted;
+    // Whitelist and none keep the shell out; only the full mode has it.
+    ctx.shellAllowed = commandsUnrestricted;
+    ctx.resolvedCommands = resolvedCommands;
+
+    auto schemas = toolSchemas(opts.maxOutputLines, skills, commandsUnrestricted,
+        ctx.shellAllowed, resolvedCommands);
 
     // Stale spill files from earlier runs go before this one starts and
     // once more on the way out, the reference's startup/exit sweep.

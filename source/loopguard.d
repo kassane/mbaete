@@ -21,7 +21,10 @@ enum windowSize = 6;
 /// Identical calls allowed; the next one trips the guard.
 enum repeatThreshold = 3;
 /// Filesystem-writing tools; they evict read-only entries from the window.
-static immutable mutatingTools = ["write_file", "edit_file", "delete_file"];
+static immutable mutatingTools = [
+    "write_file", "edit_file", "delete_file",
+    "run_command", "run_shell_command", "run_python",
+];
 
 private struct Entry
 {

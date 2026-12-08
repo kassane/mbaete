@@ -102,6 +102,72 @@ string stripControls(const(string) text)
     return clean;
 }
 
+/++
+Drop ANSI escape sequences whole: colors, cursor moves, charset selects.
+stripControls alone would leave the "[31m" tail of a color code behind, so
+terminal-shaped text (command output) passes through here first.
++/
+string stripEscapes(const(string) text)
+{
+    string clean;
+    size_t i = 0;
+    while (i < text.length)
+    {
+        if (text[i] != 0x1B)
+        {
+            clean ~= text[i];
+            ++i;
+            continue;
+        }
+        if (i + 1 >= text.length)
+            break;
+        const next = text[i + 1];
+        if (next == '[')
+        {
+            // CSI: parameters and intermediates up to the final byte.
+            i += 2;
+            while (i < text.length && text[i] < 0x40)
+                ++i;
+            if (i < text.length)
+                ++i;
+        }
+        else if (next == ']')
+        {
+            // OSC: anything up to BEL or the string terminator ESC \.
+            i += 2;
+            while (i < text.length)
+            {
+                if (text[i] == 0x07)
+                {
+                    ++i;
+                    break;
+                }
+                if (text[i] == 0x1B && i + 1 < text.length && text[i + 1] == '\\')
+                {
+                    i += 2;
+                    break;
+                }
+                ++i;
+            }
+        }
+        else if (next >= 0x20 && next <= 0x2F)
+        {
+            // An intermediate form, e.g. the charset select ESC ( B.
+            i += 2;
+            while (i < text.length && text[i] < 0x30)
+                ++i;
+            if (i < text.length)
+                ++i;
+        }
+        else
+        {
+            // Two-byte escape: drop both.
+            i += 2;
+        }
+    }
+    return clean;
+}
+
 version (unittest)
 {
     @("full sanitizer drops markers, keeps prose")
@@ -144,6 +210,18 @@ version (unittest)
         assert(stripControls("\x1b]0;title\x07red\x1b[0m") == "]0;titlered[0m");
         assert(stripControls("h\xC3\xA9llo") == "h\xC3\xA9llo");
         assert(stripControls("") == "");
+    }
+
+    @("stripEscapes removes whole sequences, not just the ESC byte")
+    unittest
+    {
+        assert(stripEscapes("\x1b[31mred\x1b[0m") == "red");
+        assert(stripEscapes("a\x1b]0;title\x07b") == "ab");
+        assert(stripEscapes("esc\x1b(B end") == "esc end");
+        assert(stripEscapes("plain") == "plain");
+        assert(stripEscapes("") == "");
+        // the tail stripControls leaves behind is gone before it runs
+        assert(stripControls(stripEscapes("\x1b]0;title\x07red\x1b[0m")) == "red");
     }
 
     @("light pass strips only a leaked head")

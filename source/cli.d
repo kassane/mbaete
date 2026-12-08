@@ -16,6 +16,12 @@ enum defaultMaxTurns = 200;
 enum productName = "mbaete";
 enum versionString = "0.4.0";
 
+/// The --commands vocabulary: unrestricted, disabled, approval (not in
+/// this build), or a comma-separated whitelist.
+enum commandsAll = "all";
+enum commandsNone = "none";
+enum commandsAsk = "ask";
+
 /// Bad command line: main prints the message and exits 1.
 class CliError : Exception
 {
@@ -55,6 +61,8 @@ struct CliOptions
     string[] skillsDirs;
     /// Turn off the read-before-write guard on existing files.
     bool noReadGuard;
+    /// Which command mode the session runs in; see the commands* enums.
+    string commands = commandsAll;
     /// Report the version and exit.
     bool versionRequested;
     FilesMode filesMode = FilesMode.sandbox;
@@ -100,6 +108,8 @@ CliOptions parseCli(string[] args)
             "skills-dir", "extra skills directory (repeatable)", &opts.skillsDirs,
             "no-read-guard", "allow overwriting files that were never read",
             &opts.noReadGuard,
+            "commands", "command execution: all, none, or a comma-separated "
+                ~ "whitelist", &opts.commands,
             "max-output-kb", "size cap in KB for tool output sent to the model",
             &opts.maxOutputKb,
             "max-output-lines", "default number of lines returned by file reads",
@@ -118,6 +128,9 @@ CliOptions parseCli(string[] args)
     catch (ConvException e)
         throw new CliError(e.msg);
 
+    if (opts.commands == commandsAsk)
+        throw new CliError("--commands ask is not supported; use all, none, "
+            ~ "or a comma-separated whitelist");
     opts.filesMode = filesModeOf(filesRaw);
     if (opts.maxOutputLines < 0)
         throw new CliError("--max-output-lines must not be negative");
@@ -187,6 +200,8 @@ Agent:
   --no-skills             skip skill discovery and the use_skill tool
   --skills-dir DIR        extra skills directory (repeatable)
   --no-read-guard         allow overwriting files that were never read
+  --commands MODE         command execution: all (default), none, or a
+                          comma-separated whitelist of command names
 
 Tool output:
   --max-output-kb N       size cap in KB for tool output sent to the model
@@ -263,6 +278,24 @@ version (unittest)
         assert(parseCli(["m", "--files", "none"]).filesMode == FilesMode.runtime);
         assert(parseCli(["m", "--files", "some"]).filesMode == FilesMode.sandbox);
         assert(parseCli(["m", "--files", "all"]).filesMode == FilesMode.unrestricted);
+    }
+
+    @("cli maps the command vocabulary")
+    unittest
+    {
+        assert(parseCli(["m"]).commands == commandsAll);
+        assert(parseCli(["m", "--commands", "all"]).commands == commandsAll);
+        assert(parseCli(["m", "--commands", "none"]).commands == commandsNone);
+        assert(parseCli(["m", "--commands", "git,ls"]).commands == "git,ls");
+        assert(helpText.canFind("--commands MODE"));
+        try
+        {
+            const ignored = parseCli(["m", "--commands", "ask"]);
+            assert(false, "expected CliError for ask");
+        }
+        catch (CliError)
+        {
+        }
     }
 
     @("cli rejects unknown flags and bad values")
