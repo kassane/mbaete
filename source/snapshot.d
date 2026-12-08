@@ -184,8 +184,8 @@ class SnapshotState
             auto names = dirtyTools.keys;
             names.sort();
             return format("error: scope is dirty (%s). "
-                ~ "Call `snapshot restore force=true` to override, "
-                ~ "or `snapshot cancel` to keep context.", join(names, ", "));
+                    ~ "Call `snapshot restore force=true` to override, "
+                    ~ "or `snapshot cancel` to keep context.", join(names, ", "));
         }
 
         long startIdx;
@@ -225,10 +225,12 @@ class SnapshotState
         ChatMessage recap;
         recap.role = "assistant";
         recap.content = ChatMessageContent(format("[snapshot: %s]\n%s\n"
-            ~ "(collapsed %s turns, saved ~%s tokens)",
-            label, summary, turnsCollapsed, savedNow));
-        if (toolCallId.length)
-            recap.toolCallId = toolCallId;
+                ~ "(collapsed %s turns, saved ~%s tokens)",
+                label, summary, turnsCollapsed, savedNow));
+        // No tool_call_id on the recap: an assistant message without
+        // tool_calls carrying one is rejected by strict providers. The
+        // restore's own tool-result message keeps the id for scope
+        // resolution instead.
 
         *box = m[0 .. startIdx] ~ [recap] ~ m[endIdx .. $];
 
@@ -285,10 +287,10 @@ class SnapshotState
             if (lastUserIdx < 0 && m[i].role == "user")
                 lastUserIdx = i;
             if (lastRestoreIdx < 0 && lastRestoreToolCallId.length
-                    && m[i].toolCallId == lastRestoreToolCallId)
+                && m[i].toolCallId == lastRestoreToolCallId)
                 lastRestoreIdx = i;
             if (lastUserIdx >= 0
-                    && (lastRestoreIdx >= 0 || !lastRestoreToolCallId.length))
+                && (lastRestoreIdx >= 0 || !lastRestoreToolCallId.length))
                 break;
         }
         long boundary = -1;
@@ -374,8 +376,10 @@ class SnapshotState
         if (!injectionDirty && cachedInjection !is null)
             return cachedInjection;
 
-        string[] lines = [historySentinel
-            ~ "\n[Snapshot history — prior investigation summaries]"];
+        string[] lines = [
+            historySentinel
+            ~ "\n[Snapshot history — prior investigation summaries]"
+        ];
         size_t totalChars;
         foreach (entry; history)
         {
@@ -407,7 +411,7 @@ version (unittest)
     // confined here exactly as boxAddressOf does in the loop.
     private ChatMessage[]* box(ref ChatMessage[] m) @trusted
     {
-        return cast(ChatMessage[]*) &m;
+        return cast(ChatMessage[]*)&m;
     }
 
     private ChatMessage toolMsg(const(string) id, const(string) text = "result")
@@ -424,11 +428,11 @@ version (unittest)
     {
         auto snap = new SnapshotState;
         assert(snap.process(parseJSON("{\"action\":\"save\"}"), null, "tc1")
-            == "error: save requires a non-empty 'label' parameter");
+                == "error: save requires a non-empty 'label' parameter");
         assert(snap.process(
                 parseJSON(format("{\"action\":\"save\",\"label\":\"%s\"}", replicate("x", 101))),
                 null, "tc1")
-            == "error: label exceeds 100 character limit");
+                == "error: label exceeds 100 character limit");
         auto ok = snap.process(parseJSON("{\"action\":\"save\",\"label\":\"probe\"}"),
             null, "tc1");
         assert(parseJSON(ok)["status"].str == "checkpoint_set");
@@ -436,7 +440,7 @@ version (unittest)
             null, "tc2");
         assert(err.startsWith("error: explicit checkpoint already active (label='probe')"));
         assert(snap.process(parseJSON("{\"action\":\"bogus\"}"), null, "")
-            == "error: invalid action 'bogus', expected one of: cancel, restore, save, status");
+                == "error: invalid action 'bogus', expected one of: cancel, restore, save, status");
     }
 
     @("explicit restore splices the scope into a recap")
@@ -445,7 +449,7 @@ version (unittest)
         auto snap = new SnapshotState;
         ChatMessage[] msgs = [systemChatMessage("sys")];
         assert(snap.process(parseJSON("{\"action\":\"save\",\"label\":\"probe\"}"),
-            box(msgs), "tc-save").length);
+                box(msgs), "tc-save").length);
         msgs ~= toolMsg("tc-save", "checkpoint set");
         msgs ~= userChatMessage("work");
         msgs ~= toolMsg("tc-x", "some result text");
@@ -455,7 +459,9 @@ version (unittest)
         assert(parseJSON(resp)["turns_collapsed"].integer == 2);
         assert(msgs.length == 3 && msgs[2].role == "assistant");
         assert(msgs[2].getAllTextContent().startsWith("[snapshot: probe]"));
-        assert(msgs[2].toolCallId == "tc-r");
+        // The recap must carry no tool_call_id: an assistant message with
+        // tool_call_id but no tool_calls is rejected by strict providers.
+        assert(msgs[2].toolCallId == "");
         // The marker is gone now, so a second explicit-free restore falls
         // to the implicit boundary instead of failing.
         assert(!snap.explicitActive);
@@ -474,7 +480,7 @@ version (unittest)
             parseJSON("{\"action\":\"restore\",\"summary\":\"s\"}"), box(msgs), "tc1");
         assert(blocked.startsWith("error: scope is dirty (write_file)"));
         assert(blocked.indexOf("force=true") >= 0
-            && blocked.indexOf("snapshot cancel") >= 0);
+                && blocked.indexOf("snapshot cancel") >= 0);
         auto forced = snap.process(
             parseJSON("{\"action\":\"restore\",\"summary\":\"s\",\"force\":true}"),
             box(msgs), "tc1");
@@ -517,14 +523,16 @@ version (unittest)
     {
         auto snap = new SnapshotState;
         assert(snap.injectIntoPrompt() is null);
-        ChatMessage[] msgs = [systemChatMessage("sys"), userChatMessage("q"), toolMsg("t", "r")];
+        ChatMessage[] msgs = [
+            systemChatMessage("sys"), userChatMessage("q"), toolMsg("t", "r")
+        ];
         auto fat = replicate("f", 3900); // display cap trims it to 1200 chars
         foreach (i; 0 .. 6)
         {
             msgs ~= userChatMessage(format("q%s", i));
             msgs ~= toolMsg(format("t%s", i), "r");
             snap.process(parseJSON(format(
-                "{\"action\":\"restore\",\"summary\":\"%s\"}", fat)), box(msgs), "");
+                    "{\"action\":\"restore\",\"summary\":\"%s\"}", fat)), box(msgs), "");
         }
         auto text = snap.injectIntoPrompt();
         assert(text !is null && text.startsWith(SnapshotState.historySentinel));
