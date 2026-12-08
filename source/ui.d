@@ -473,9 +473,9 @@ version (unittest)
         auto tmp = File.tmpfile();
         auto view = TurnView(tmp, false, false);
         view.context("1 tool results pruned");
-        view.error("error: stopped after 3 turns with tool calls");
+        view.error("warning: max turns reached, agent stopped.");
         tmp.rewind();
         assert(tmp.readln().strip == "context> 1 tool results pruned");
-        assert(tmp.readln().strip == "error: stopped after 3 turns with tool calls");
+        assert(tmp.readln().strip == "warning: max turns reached, agent stopped.");
     }
 }

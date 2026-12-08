@@ -434,8 +434,10 @@ private int runTask(const(string) task, ref Provider provider,
     }
     if (!answer.length)
     {
+        // Exhausted, not failed: the reference exits 2 when the turn cap
+        // ends a run before an answer.
         writeContinue(ctx.baseDir, messages);
-        return 1;
+        return 2;
     }
     appendHistory(ctx.baseDir, task, answer);
     // A terminal gets inert text, a pipe gets the bytes as produced.
@@ -511,7 +513,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             messages ~= toolChatMessage(call.name, result, call.id);
         }
     }
-    view.error(format("error: stopped after %s turns with tool calls", maxTurns));
+    view.error("warning: max turns reached, agent stopped.");
     return "";
 }
 

@@ -2,14 +2,14 @@
 module mbaete.provider;
 
 import std.math : isNaN;
-import std.net.curl : HTTPStatusException, post, HTTP;
+import std.net.curl : CurlException, HTTPStatusException, post, HTTP;
 import core.time : dur, minutes, Duration, MonoTime;
 import core.thread : Thread;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
 import std.random : uniform01;
 import std.format : format;
-import std.string : splitLines;
+import std.string : lastIndexOf, splitLines;
 import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
@@ -161,6 +161,16 @@ struct Provider
     }
 }
 
+/++
+Curl's error text ends in the handle address (`... on handle 7F3A...`),
+which changes every run and tells a reader nothing; keep the reason.
++/
+private string stableCurlText(const(string) msg)
+{
+    const at = msg.lastIndexOf(" on handle ");
+    return at < 0 ? msg : msg[0 .. at];
+}
+
 /// Statuses worth another send (openai-python recipe). The 400/413/422
 /// refusals are not here: chatWithRetry answers those with a smaller view.
 bool isTransientStatus(int status)
@@ -199,6 +209,8 @@ private char[] postWithRetry(scope char[]delegate() send,
             return send();
         catch (HTTPStatusException e)
             failure = e;
+        catch (CurlException e)
+            throw new Exception(stableCurlText(e.msg));
         if (requestAbandoned || attempt >= maxTransientRetries
             || !isTransientStatus(failure.status))
             throw failure;
