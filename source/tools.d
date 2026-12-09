@@ -82,14 +82,11 @@ enum FilesMode
     runtime, /// .mbaete/ only
 }
 
-/// Everything a tool call needs beyond its arguments: where paths resolve
-/// against and which roots are reachable.
 /// One image view_image stashed, waiting for the next turn's request.
 struct StashedImage
 {
     string dataUrl;
     string question;
-    string path;
 }
 
 /// Images view_image has loaded and the loop has not attached yet.
@@ -98,6 +95,8 @@ class ImageStash
     StashedImage[] items;
 }
 
+/// Everything a tool call needs beyond its arguments: where paths resolve
+/// against and which roots are reachable.
 struct ToolContext
 {
     string baseDir;
@@ -987,10 +986,8 @@ private string viewImage(const(JSONValue) args, const(ToolContext) ctx)
     catch (Exception e)
         return format("error: view_image: failed to read %s: %s", imagePath, e.msg);
 
-    if (ctx.images is null)
-        return "error: view_image tool is not available";
     imageStashOf(ctx).items ~= StashedImage(
-        "data:" ~ *mime ~ ";base64," ~ Base64.encode(data).idup, question, imagePath);
+        "data:" ~ *mime ~ ";base64," ~ Base64.encode(data).idup, question);
     return format(
         "Image loaded: %s (%s KB). The image has been attached and will be visible "
             ~ "on your next turn. Proceed to analyze it.",
