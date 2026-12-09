@@ -405,7 +405,8 @@ version (unittest)
     import std.algorithm : startsWith;
     import std.json : parseJSON;
     import std.string : indexOf;
-    import openai : assistantChatMessage, systemChatMessage, userChatMessage;
+    import openai : ChatMessageFunctionCall, ChatMessageToolCall, assistantChatMessage,
+        systemChatMessage, toolChatMessage, userChatMessage;
 
     // -preview=safer rejects &local at a non-scope parameter; the escape is
     // confined here exactly as boxAddressOf does in the loop.
@@ -414,136 +415,216 @@ version (unittest)
         return cast(ChatMessage[]*)&m;
     }
 
-    private ChatMessage toolMsg(const(string) id, const(string) text = "result")
+    /// One assistant turn issuing a single call, as the loop appends it.
+    private ChatMessage callsOf(const(string) name, const(string) id)
     {
-        ChatMessage m;
-        m.role = "tool";
-        m.toolCallId = id;
-        m.content = ChatMessageContent(text);
+        auto m = assistantChatMessage("");
+        m.toolCalls = [ChatMessageToolCall(id,
+                ChatMessageFunctionCall(name, "{}"))];
         return m;
     }
 
+    /// Every tool result still answers a call some assistant turn issued.
+    private void assertNoOrphans(const(ChatMessage)[] msgs)
+    {
+        string[] defined;
+        foreach (const m; msgs)
+            foreach (tc; m.toolCalls)
+                defined ~= tc.id;
+        foreach (const m; msgs)
+            if (m.role == "tool")
+                assert(defined.canFind(m.toolCallId), "orphaned " ~ m.toolCallId);
+    }
+
     @("save validation and the double-save refusal")
-    void testSaveValidation()
+    unittest
     {
         auto snap = new SnapshotState;
-        assert(snap.process(parseJSON("{\"action\":\"save\"}"), null, "tc1")
+        assert(snap.process(parseJSON(`{"action":"save"}`), null, "tc1")
                 == "error: save requires a non-empty 'label' parameter");
-        assert(snap.process(
-                parseJSON(format("{\"action\":\"save\",\"label\":\"%s\"}", replicate("x", 101))),
-                null, "tc1")
-                == "error: label exceeds 100 character limit");
-        auto ok = snap.process(parseJSON("{\"action\":\"save\",\"label\":\"probe\"}"),
+        assert(snap.process(parseJSON(format(
+                        `{"action":"save","label":"%s"}`, replicate("x", 101))),
+                null, "tc1") == "error: label exceeds 100 character limit");
+        auto ok = snap.process(parseJSON(`{"action":"save","label":"probe"}`),
             null, "tc1");
         assert(parseJSON(ok)["status"].str == "checkpoint_set");
-        auto err = snap.process(parseJSON("{\"action\":\"save\",\"label\":\"second\"}"),
+        auto err = snap.process(parseJSON(`{"action":"save","label":"second"}`),
             null, "tc2");
         assert(err.startsWith("error: explicit checkpoint already active (label='probe')"));
-        assert(snap.process(parseJSON("{\"action\":\"bogus\"}"), null, "")
+        assert(snap.process(parseJSON(`{"action":"bogus"}`), null, "")
                 == "error: invalid action 'bogus', expected one of: cancel, restore, save, status");
     }
 
-    @("explicit restore splices the scope into a recap")
-    void testExplicitRestoreSplice()
+    @("explicit restore collapses only from the save point")
+    unittest
     {
         auto snap = new SnapshotState;
-        ChatMessage[] msgs = [systemChatMessage("sys")];
-        assert(snap.process(parseJSON("{\"action\":\"save\",\"label\":\"probe\"}"),
-                box(msgs), "tc-save").length);
-        msgs ~= toolMsg("tc-save", "checkpoint set");
-        msgs ~= userChatMessage("work");
-        msgs ~= toolMsg("tc-x", "some result text");
+        ChatMessage[] msgs = [
+            systemChatMessage("sys"), userChatMessage("first question"),
+            callsOf("read_file", "tc_pre"),
+            toolChatMessage("read_file", "pre-save content", "tc_pre"),
+            callsOf("snapshot", "tc_save"),
+        ];
+        assert(snap.process(parseJSON(`{"action":"save","label":"auth"}`),
+                box(msgs), "tc_save").length);
+        msgs ~= toolChatMessage("snapshot", `{"status":"checkpoint_set"}`, "tc_save");
+        msgs ~= callsOf("read_file", "tc_post");
+        msgs ~= toolChatMessage("read_file", "post-save content", "tc_post");
+        // The loop appends the turn that issued the restore before dispatching it.
+        msgs ~= callsOf("snapshot", "tc_restore");
+
         auto resp = snap.process(
-            parseJSON("{\"action\":\"restore\",\"summary\":\"key facts\"}"), box(msgs), "tc-r");
+            parseJSON(`{"action":"restore","summary":"Auth uses JWT in jwt.py"}`),
+            box(msgs), "tc_restore");
         assert(parseJSON(resp)["status"].str == "collapsed");
-        assert(parseJSON(resp)["turns_collapsed"].integer == 2);
-        assert(msgs.length == 3 && msgs[2].role == "assistant");
-        assert(msgs[2].getAllTextContent().startsWith("[snapshot: probe]"));
-        // The recap must carry no tool_call_id: an assistant message with
-        // tool_call_id but no tool_calls is rejected by strict providers.
-        assert(msgs[2].toolCallId == "");
-        // The marker is gone now, so a second explicit-free restore falls
-        // to the implicit boundary instead of failing.
+        // Everything written before the save marker survives the splice.
+        assert(msgs[1].getAllTextContent() == "first question");
+        bool keptPreSave;
+        foreach (m; msgs)
+            if (m.getAllTextContent().indexOf("pre-save content") >= 0)
+                keptPreSave = true;
+        assert(keptPreSave);
+        // The restore's own turn is the tail, so its result lands after it.
+        assert(msgs[$ - 1].role == "assistant"
+            && msgs[$ - 1].toolCalls.length == 1
+            && msgs[$ - 1].toolCalls[0].id == "tc_restore");
+        assert(msgs[$ - 2].role == "assistant"
+            && msgs[$ - 2].getAllTextContent().startsWith("[snapshot: auth]"));
+        assert(msgs[$ - 2].toolCallId == ""); // strict providers reject it
+        assertNoOrphans(msgs);
         assert(!snap.explicitActive);
     }
 
     @("dirty scope blocks restore unless forced")
-    void testDirtyProtection()
+    unittest
     {
         auto snap = new SnapshotState;
-        ChatMessage[] msgs = [systemChatMessage("sys"), userChatMessage("q")];
-        msgs ~= toolMsg("t0", "r0");
+        ChatMessage[] msgs = [
+            systemChatMessage("sys"), userChatMessage("q"),
+            callsOf("write_file", "t0"), toolChatMessage("write_file", "r0", "t0"),
+            callsOf("snapshot", "tc1"),
+        ];
         snap.markDirty("write_file");
         assert(!readOnlyTools.canFind("write_file"));
         assert(readOnlyTools.canFind("read_file") && readOnlyTools.canFind("think"));
         auto blocked = snap.process(
-            parseJSON("{\"action\":\"restore\",\"summary\":\"s\"}"), box(msgs), "tc1");
+            parseJSON(`{"action":"restore","summary":"s"}`), box(msgs), "tc1");
         assert(blocked.startsWith("error: scope is dirty (write_file)"));
         assert(blocked.indexOf("force=true") >= 0
-                && blocked.indexOf("snapshot cancel") >= 0);
-        auto forced = snap.process(
-            parseJSON("{\"action\":\"restore\",\"summary\":\"s\",\"force\":true}"),
-            box(msgs), "tc1");
+            && blocked.indexOf("snapshot cancel") >= 0);
+        auto st = parseJSON(snap.process(parseJSON(`{"action":"status"}`), null, ""));
+        assert(st["stats"]["blocked"].integer == 1);
+        assert(st["dirty"].boolean);
+
+        auto forced = snap.process(parseJSON(
+                `{"action":"restore","summary":"s","force":true}`), box(msgs), "tc1");
         assert(parseJSON(forced)["status"].str == "collapsed");
+        st = parseJSON(snap.process(parseJSON(`{"action":"status"}`), null, ""));
+        assert(st["stats"]["force_restores"].integer == 1);
+        assert(!st["dirty"].boolean); // a restore clears the scope
     }
 
     @("implicit restore starts after the newest user message")
-    void testImplicitRestore()
+    unittest
     {
         auto snap = new SnapshotState;
         ChatMessage[] msgs = [
-            systemChatMessage("sys"),
-            userChatMessage("q1"),
-            toolMsg("t1", "r1"),
+            systemChatMessage("sys"), userChatMessage("q1"),
+            callsOf("read_file", "t1"), toolChatMessage("read_file", "r1", "t1"),
+            callsOf("snapshot", "tc_r"),
         ];
         auto resp = snap.process(
-            parseJSON("{\"action\":\"restore\",\"summary\":\"done\"}"), box(msgs), "tc-r");
+            parseJSON(`{"action":"restore","summary":"done"}`), box(msgs), "tc_r");
         assert(parseJSON(resp)["status"].str == "collapsed");
-        assert(parseJSON(resp)["turns_collapsed"].integer == 1);
-        // A second restore with no newer user message hits the empty scope.
+        assert(parseJSON(resp)["turns_collapsed"].integer == 2);
+        // Recap first, then the untouched turn that asked for the restore.
+        assert(msgs.length == 4 && msgs[2].role == "assistant");
+        assert(msgs[2].getAllTextContent().startsWith("[snapshot: investigation]"));
+        assert(msgs[3].toolCalls[0].id == "tc_r");
+        // The loop files the restore result, which becomes the next boundary.
+        msgs ~= toolChatMessage("snapshot", resp, "tc_r");
         auto again = snap.process(
-            parseJSON("{\"action\":\"restore\",\"summary\":\"more\"}"), box(msgs), "");
+            parseJSON(`{"action":"restore","summary":"more"}`), box(msgs), "tc_r2");
         assert(parseJSON(again)["status"].str == "warning");
+        assert(parseJSON(again)["message"].str.indexOf("empty") >= 0);
+        assertNoOrphans(msgs);
+    }
+
+    @("implicit restore with no user message reports no checkpoint")
+    unittest
+    {
+        auto snap = new SnapshotState;
+        ChatMessage[] msgs = [systemChatMessage("sys")];
+        assert(snap.process(parseJSON(`{"action":"restore","summary":"s"}`),
+                box(msgs), "tc_r")
+                == "error: no implicit checkpoint found (no user message in history)");
     }
 
     @("cancel reports and clears the checkpoint")
-    void testCancel()
+    unittest
     {
         auto snap = new SnapshotState;
-        auto none = snap.process(parseJSON("{\"action\":\"cancel\"}"), null, "");
+        auto none = snap.process(parseJSON(`{"action":"cancel"}`), null, "");
         assert(parseJSON(none)["status"].str == "no_checkpoint");
-        snap.process(parseJSON("{\"action\":\"save\",\"label\":\"x\"}"), null, "tc1");
-        auto ok = snap.process(parseJSON("{\"action\":\"cancel\"}"), null, "");
+        snap.process(parseJSON(`{"action":"save","label":"x"}`), null, "tc1");
+        auto ok = snap.process(parseJSON(`{"action":"cancel"}`), null, "");
         assert(parseJSON(ok)["status"].str == "cleared");
         assert(!snap.explicitActive);
     }
 
+    @("status reports the checkpoint, dirty tools and stats")
+    unittest
+    {
+        auto snap = new SnapshotState;
+        auto fresh = parseJSON(snap.process(parseJSON(`{"action":"status"}`), null, ""));
+        assert(!fresh["explicit_active"].boolean && !fresh["dirty"].boolean);
+        assert(fresh["history_count"].integer == 0);
+        snap.process(parseJSON(`{"action":"save","label":"auth"}`), null, "tc1");
+        snap.markDirty("edit_file");
+        snap.markDirty("run_command");
+        snap.markDirty("read_file"); // read-only never dirties
+        auto st = parseJSON(snap.process(parseJSON(`{"action":"status"}`), null, ""));
+        assert(st["explicit_active"].boolean && st["explicit_label"].str == "auth");
+        assert(st["dirty"].boolean);
+        assert(st["dirty_tools"].array.length == 2);
+        assert(st["dirty_tools"].array[0].str == "edit_file");
+        assert(st["stats"]["saves"].integer == 1);
+    }
+
     @("prompt injection caches and honors the budget")
-    void testInjection()
+    unittest
     {
         auto snap = new SnapshotState;
         assert(snap.injectIntoPrompt() is null);
         ChatMessage[] msgs = [
-            systemChatMessage("sys"), userChatMessage("q"), toolMsg("t", "r")
+            systemChatMessage("sys"), userChatMessage("q"),
+            callsOf("read_file", "t"), toolChatMessage("read_file", "r", "t"),
         ];
-        auto fat = replicate("f", 3900); // display cap trims it to 1200 chars
+        const fat = replicate("f", 3900); // display cap trims it to 1200 chars
         foreach (i; 0 .. 6)
         {
             msgs ~= userChatMessage(format("q%s", i));
-            msgs ~= toolMsg(format("t%s", i), "r");
-            snap.process(parseJSON(format(
-                    "{\"action\":\"restore\",\"summary\":\"%s\"}", fat)), box(msgs), "");
+            msgs ~= callsOf("read_file", format("t%s", i));
+            msgs ~= toolChatMessage("read_file", "r", format("t%s", i));
+            msgs ~= callsOf("snapshot", format("tc_r%s", i));
+            const id = format("tc_r%s", i);
+            const r = snap.process(parseJSON(format(
+                    `{"action":"restore","summary":"%s"}`, fat)), box(msgs), id);
+            assert(parseJSON(r)["status"].str == "collapsed", r);
+            msgs ~= toolChatMessage("snapshot", r, id);
         }
         auto text = snap.injectIntoPrompt();
         assert(text !is null && text.startsWith(SnapshotState.historySentinel));
         assert(text == snap.injectIntoPrompt()); // cached
         // Budget 6000 chars, each line ~1220: only a few entries fit.
-        size_t entryCount, at;
+        // indexOf yields -1 once spent; a size_t would wrap that to a huge
+        // index and spin forever.
+        ptrdiff_t entryCount, at;
         while ((at = text.indexOf("- [", at)) >= 0)
         {
             ++entryCount;
             at += 3;
         }
-        assert(entryCount < 6);
+        assert(entryCount > 0 && entryCount < 6);
     }
 }
