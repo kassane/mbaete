@@ -73,6 +73,14 @@ Changed:
   bad `offset` before a missing `file_path`, matching the reference's
   argument order.
 
+Fixed:
+
+- Model replies keep their UTF-8 bytes. The provider POST collects the
+  response raw instead of through Phobos's `post()`, which transcodes a
+  JSON reply that declares no charset as if it were ISO-8859-1 and
+  turned every `—` in an answer into three mojibake codepoints; JSON is
+  always UTF-8, so the bytes now reach `parseJSON` untouched.
+
 ## 0.4.0 (2026-12-04)
 
 Added:

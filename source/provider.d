@@ -2,7 +2,7 @@
 module mbaete.provider;
 
 import std.math : isNaN;
-import std.net.curl : CurlException, HTTPStatusException, post, HTTP;
+import std.net.curl : CurlException, HTTPStatusException, HTTP;
 import core.time : dur, minutes, Duration, MonoTime;
 import core.thread : Thread;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
@@ -147,7 +147,7 @@ struct Provider
             requestAbandoned = false; // this send starts fresh
             scope (exit)
                 requestSocket = -1;
-            return post(apiBase ~ completionPath, toJSON(request), http);
+            return rawPost(apiBase ~ completionPath, toJSON(request), http);
         });
         auto value = parseJSON(response);
         if (cache !is null && cacheable)
@@ -274,6 +274,39 @@ Duration retryDelay(int attempt)
         ms = maxRetryDelay.total!"msecs";
     ms = cast(long)(ms * (0.75 + 0.25 * uniform01()));
     return dur!"msecs"(ms);
+}
+
+/++
+POST with the body fed by a reader and the reply collected as raw bytes.
+
+Phobos's `post()` transcodes the reply through the charset read off the
+headers, defaulting to ISO-8859-1, so a JSON reply that carries no
+`charset=` has its UTF-8 bytes re-encoded into mojibake. The API always
+answers UTF-8, so the bytes are taken as they arrive.
++/
+private char[] rawPost(const string url, const(char)[] body, HTTP http)
+{
+    char[] reply;
+    auto remaining = body;
+    http.contentLength = body.length;
+    http.onSend = (void[] buf) {
+        const take = buf.length < remaining.length ? buf.length : remaining.length;
+        if (take == 0)
+            return 0;
+        buf[0 .. take] = cast(void[]) remaining[0 .. take]; // as Phobos's own sender does
+        remaining = remaining[take .. $];
+        return take;
+    };
+    http.onReceive = (ubyte[] chunk) {
+        reply ~= cast(char[]) chunk;
+        return chunk.length;
+    };
+    http.url = url;
+    http.perform();
+    if (http.statusLine.code < 200 || http.statusLine.code > 299)
+        throw new HTTPStatusException(http.statusLine.code,
+            "HTTP request returned status code " ~ format("%s", http.statusLine.code));
+    return reply;
 }
 
 /// Send once, retrying transient statuses. Ctrl-C (requestAbandoned)
@@ -658,5 +691,59 @@ version (unittest)
         assert(e !is null && e.status == 429);
         assert(calls == 1);
         requestAbandoned = false; // leave the module clean for other tests
+    }
+
+    @("a reply's UTF-8 bytes reach the parser untouched")
+    unittest
+    {
+        import std.socket : InternetAddress, TcpSocket;
+        import std.conv : to;
+        import core.thread : Thread;
+
+        // A server that answers with raw UTF-8 and no charset= header.
+        immutable payload = "A \xe2\x80\x94 B";
+        immutable body = "{\"content\":\"" ~ payload ~ "\"}";
+        auto listener = new TcpSocket;
+        listener.bind(new InternetAddress("127.0.0.1", 0));
+        listener.listen(1);
+        const port = (cast(InternetAddress) listener.localAddress).port;
+        auto worker = new Thread({
+            scope (exit)
+                listener.close();
+            auto client = listener.accept();
+            scope (exit)
+                client.close();
+            char[4096] buf;
+            string request;
+            while (request.length < 4096)
+            {
+                const got = client.receive(buf);
+                if (got <= 0)
+                    break;
+                request ~= buf[0 .. got];
+                const headerEnd = request.indexOf("\r\n\r\n");
+                if (headerEnd < 0)
+                    continue;
+                // Stop once the whole body has arrived.
+                const declared = request.indexOf("Content-Length: ");
+                if (declared >= 0
+                    && request.length >= headerEnd + 4
+                        + request[declared .. $].splitLines[0]["Content-Length: ".length .. $].to!size_t)
+                    break;
+            }
+            immutable head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                ~ "Content-Length: " ~ body.length.to!string ~ "\r\nConnection: close\r\n\r\n";
+            client.send(cast(const(void)[]) (head ~ body));
+        });
+        worker.start();
+        scope (exit)
+            worker.join();
+
+        auto http = HTTP();
+        http.method = HTTP.Method.post;
+        auto reply = rawPost("http://127.0.0.1:" ~ port.to!string ~ "/v1/chat/completions",
+            "{}", http);
+        assert(reply.length == body.length, "the reply was transcoded or truncated");
+        assert(reply == body, "expected raw UTF-8, got mojibake");
     }
 }
