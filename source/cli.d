@@ -14,7 +14,7 @@ enum defaultMaxTurns = 200;
 /// Product name and version; keep versionString in step with dub.json
 /// at every release.
 enum productName = "mbaete";
-enum versionString = "0.4.0";
+enum versionString = "0.4.1";
 
 /// The --commands vocabulary: unrestricted, disabled, approval (not in
 /// this build), or a comma-separated whitelist.

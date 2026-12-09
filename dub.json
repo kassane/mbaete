@@ -1,6 +1,6 @@
 {
 	"name": "mbaete",
-	"version": "0.4.0",
+	"version": "0.4.1",
 	"description": "open-source CLI coding agent",
 	"license": "Apache-2.0",
 	"targetPath": "build",
