@@ -9,7 +9,7 @@ import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
 import std.random : uniform01;
 import std.format : format;
-import std.string : lastIndexOf, splitLines;
+import std.string : indexOf, lastIndexOf, splitLines;
 import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
@@ -107,14 +107,19 @@ struct Provider
     +/
     ChatReply chat(scope ChatMessage[] messages, JSONValue toolsJson = JSONValue.init)
     {
-        auto request = parseJSON(
-            serializeJson(chatCompletionRequest(model, messages.dup, maxTokens, temperature)));
+        auto requestJson = serializeJson(
+            chatCompletionRequest(model, messages.dup, maxTokens, temperature));
+        auto request = parseJSON(requestJson);
         if (toolsJson.type == JSONType.array)
             request["tools"] = toolsJson;
 
+        // A vision request never touches the cache: its key and its row
+        // would both carry the base64 payload.
+        const cacheable = requestJson.indexOf(imageContentMarker) < 0;
+
         // A broken cache must not brick a run: a failed lookup, like a
         // miss, falls through to the network.
-        if (cache !is null)
+        if (cache !is null && cacheable)
         {
             try
             {
@@ -145,7 +150,7 @@ struct Provider
             return post(apiBase ~ completionPath, toJSON(request), http);
         });
         auto value = parseJSON(response);
-        if (cache !is null)
+        if (cache !is null && cacheable)
         {
             auto message = messageOf(value);
             if (message.type == JSONType.object)
@@ -169,6 +174,88 @@ private string stableCurlText(const(string) msg)
 {
     const at = msg.lastIndexOf(" on handle ");
     return at < 0 ? msg : msg[0 .. at];
+}
+
+/// What the serializers emit for an image part, wherever it sits in a
+/// message's content.
+enum imageContentMarker = `"type":"image_url"`;
+
+/// Note left on a message whose image payload was dropped.
+enum imageStrippedNote = " [image data removed: the model rejected it]";
+
+/// True when any message carries an image part.
+bool hasImageContent(const(ChatMessage)[] messages)
+{
+    foreach (const m; messages)
+        if (serializeJson(m).indexOf(imageContentMarker) >= 0)
+            return true;
+    return false;
+}
+
+/// Index of the newest image-carrying message, -1 when there is none.
+private long lastImageIndex(const(ChatMessage)[] messages)
+{
+    for (long i = cast(long) messages.length - 1; i >= 0; --i)
+        if (serializeJson(messages[i]).indexOf(imageContentMarker) >= 0)
+            return i;
+    return -1;
+}
+
+/// True when an attached image has no assistant reply after it yet.
+bool imagePending(const(ChatMessage)[] messages)
+{
+    const at = lastImageIndex(messages);
+    if (at < 0)
+        return false;
+    foreach (m; messages[at + 1 .. $])
+        if (m.role == "assistant")
+            return false;
+    return true;
+}
+
+/// Replace the newest image-carrying message with plain text, so an image
+/// the model never got to answer still tells it what happened.
+void replaceLastImageMessage(ref ChatMessage[] messages, const(string) text)
+{
+    const at = lastImageIndex(messages);
+    if (at < 0)
+        return;
+    messages[at].role = "user";
+    messages[at].content = ChatMessageContent(text);
+}
+
+/// Text parts of one message's content. The library helper is `const`
+/// and its array-form visitor cannot bind there, so it returns nothing
+/// for an image message; this reads mutable content instead, which is
+/// what every caller holds.
+private string allTextOf(ref ChatMessage m)
+{
+    import mir.algebraic : optionalMatch;
+    import std.array : Appender;
+
+    Appender!string appender;
+    m.content.optionalMatch!(
+        (string text) { appender.put(text); },
+        (ChatUserMessageContentItem[] items)
+        {
+            foreach (item; items)
+                item.optionalMatch!(
+                    (ChatUserMessageTextContent textContent)
+                    {
+                        appender.put(textContent.text);
+                    }
+                );
+        },
+    );
+    return appender.data;
+}
+
+/// Drop every image part, leaving the text and a note saying why.
+void stripImageContent(ref ChatMessage[] messages, const(string) note)
+{
+    foreach (ref m; messages)
+        if (serializeJson(m).indexOf(imageContentMarker) >= 0)
+            m.content = ChatMessageContent(allTextOf(m) ~ note);
 }
 
 /// Statuses worth another send (openai-python recipe). The 400/413/422
@@ -252,6 +339,16 @@ bool isRejectedRequest(int status)
 {
     return status == httpBadRequest || status == httpPayloadTooLarge
         || status == httpUnprocessableEntity;
+}
+
+/++
+A refusal that blames the request rather than its size, so one retry
+with the images taken out is worth trying. A 413 is left to the context
+sizing: an oversized prompt is not fixed by dropping an image.
++/
+bool isImageStrippableRejection(int status)
+{
+    return status == httpBadRequest || status == httpUnprocessableEntity;
 }
 
 /++
@@ -359,10 +456,44 @@ version (unittest)
     unittest
     {
         assert(isRejectedRequest(httpBadRequest));
+        assert(isImageStrippableRejection(httpBadRequest)
+            && isImageStrippableRejection(httpUnprocessableEntity));
+        assert(!isImageStrippableRejection(httpPayloadTooLarge));
         assert(isRejectedRequest(httpPayloadTooLarge));
         assert(isRejectedRequest(httpUnprocessableEntity));
         assert(!isRejectedRequest(401) && !isRejectedRequest(404));
         assert(!isRejectedRequest(429) && !isRejectedRequest(500));
+    }
+
+    @("image parts are found, tracked and stripped")
+    unittest
+    {
+        ChatMessage[] messages = [
+            systemChatMessage("sys"),
+            userChatMessageWithImages("[image] describe",
+                ["data:image/png;base64,AAAA"]),
+        ];
+        assert(hasImageContent(messages));
+        assert(!hasImageContent([userChatMessage("plain")]));
+        assert(imagePending(messages)); // nothing has answered it yet
+        messages ~= assistantChatMessage("a red square");
+        assert(!imagePending(messages));
+
+        // An answered image keeps its place; only the payload goes.
+        stripImageContent(messages, imageStrippedNote);
+        assert(!hasImageContent(messages));
+        assert(allTextOf(messages[1]) == "[image] describe" ~ imageStrippedNote);
+        assert(allTextOf(messages[2]) == "a red square");
+
+        // A pending one is replaced outright, so the model learns why.
+        ChatMessage[] pending = [
+            userChatMessageWithImages("[image] describe", ["data:image/png;base64,AAAA"]),
+        ];
+        replaceLastImageMessage(pending, "[image] the provider refused it");
+        assert(!hasImageContent(pending));
+        assert(pending[0].role == "user");
+        assert(allTextOf(pending[0]) == "[image] the provider refused it");
+        assert(!imagePending(pending));
     }
 
     @("a 200 body with an error object reports the provider's own line")

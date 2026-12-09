@@ -9,13 +9,14 @@ import std.ascii : isAlpha, isDigit, isHexDigit;
 import std.datetime : Clock, UTC;
 import std.digest : LetterCase, toHexString;
 import std.digest.sha : sha256Of;
+import std.base64 : Base64;
 import std.file : DirEntry, FileException, SpanMode, append, dirEntries, exists,
-    getcwd, isDir, isFile, isSymlink, mkdirRecurse, read, readLink, rename,
+    getcwd, getSize, isDir, isFile, isSymlink, mkdirRecurse, read, readLink, rename,
     rmdirRecurse, write;
 import std.format : format;
 import std.json : JSONException, JSONType, JSONValue, toJSON;
 import std.path : baseName, buildNormalizedPath, buildPath, dirName,
-    globMatch, isAbsolute, relativePath;
+    extension, globMatch, isAbsolute, relativePath;
 import std.process : environment;
 import std.regex : Regex, matchFirst, regex;
 import std.stdio : File, KeepTerminator;
@@ -45,6 +46,16 @@ enum defaultMaxOutputBytes = 50 * 1024;
 enum defaultMaxReadLines = 2000;
 enum maxLineLength = 2000;
 enum binaryCheckBytes = 8 * 1024;
+/// Extensions view_image accepts, mapped to the MIME type it stashes.
+immutable string[string] imageMime = [
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+];
+/// Largest image view_image reads; bigger ones are refused, not stashed.
+enum maxImageBytes = 20 * 1024 * 1024;
+/// Text an injected image turn carries, with or without a question.
+enum imageSyntheticPrefix = "[image]";
+enum imageDefaultQuestion = "Describe and analyze the attached image(s).";
 /// One read_multiple_files call may request at most this many entries.
 enum maxReadFiles = 20;
 enum checkSumHexLen = 8;
@@ -73,6 +84,20 @@ enum FilesMode
 
 /// Everything a tool call needs beyond its arguments: where paths resolve
 /// against and which roots are reachable.
+/// One image view_image stashed, waiting for the next turn's request.
+struct StashedImage
+{
+    string dataUrl;
+    string question;
+    string path;
+}
+
+/// Images view_image has loaded and the loop has not attached yet.
+class ImageStash
+{
+    StashedImage[] items;
+}
+
 struct ToolContext
 {
     string baseDir;
@@ -95,6 +120,8 @@ struct ToolContext
     TodoState todo;
     /// Snapshot checkpoint state; created with every session.
     SnapshotState snapshot;
+    /// Images view_image staged for the next turn; created with every session.
+    ImageStash images;
     /// Box around the session's message array: a restore splices it in place.
     ChatMessage[]* messagesBox;
     /// Command mode: anything runs when true, only the names in
@@ -157,6 +184,12 @@ turn); the const cast is confined here, as in `thinkingOf`.
 SnapshotState snapshotOf(const(ToolContext) ctx) @trusted
 {
     return cast(SnapshotState) ctx.snapshot;
+}
+
+/// The staged images a context carries; same confinement as `snapshotOf`.
+ImageStash imageStashOf(const(ToolContext) ctx) @trusted
+{
+    return cast(ImageStash) ctx.images;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -580,7 +613,12 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
 
     if (raw[0 .. raw.length < binaryCheckBytes ? raw.length : binaryCheckBytes]
         .any!(b => b == 0))
+    {
+        if (extension(resolved).toLower() in imageMime)
+            return format(
+                "error: %s is an image file. Use view_image to analyze it.", filePath);
         return format("error: binary file detected: %s", filePath);
+    }
 
     const(char)[] text;
     try
@@ -901,6 +939,62 @@ private string readFiles(const(JSONValue) args, const(ToolContext) ctx)
         output ~= format("\n\n[batch_truncated: %s file(s) skipped due to size limit]",
             skipped);
     return output;
+}
+
+/++
+Load an image for the model: resolve it like any other read, prove it is
+a format worth stashing, then park a data URL that the loop attaches to
+the next turn's request.
++/
+private string viewImage(const(JSONValue) args, const(ToolContext) ctx)
+{
+    string imagePath;
+    if (auto err = requireStr(args, "view_image", "image_path", imagePath))
+        return err;
+    auto question = optionalStr(args, "question", "");
+    string resolved;
+    try
+        resolved = safeResolve(imagePath, ctx.baseDir, ctx.mode,
+            ctx.extraReadRoots, ctx.extraWriteRoots);
+    catch (PathError e)
+        return "error: " ~ e.msg;
+
+    if (!exists(resolved))
+        return format("error: file not found: %s", imagePath);
+    if (isDir(resolved))
+        return format("error: %s is a directory, not an image file", imagePath);
+
+    const ext = extension(resolved).toLower();
+    auto mime = ext in imageMime;
+    if (mime is null)
+        return format("error: unsupported image format (%s). "
+                ~ "Supported: PNG, JPEG, GIF, WebP (and BMP on some providers).",
+            ext);
+
+    ulong size;
+    try
+        size = getSize(resolved);
+    catch (Exception e)
+        return format("error: view_image: failed to stat %s: %s", imagePath, e.msg);
+    if (size == 0)
+        return "error: image file is empty";
+    if (size > maxImageBytes)
+        return format("error: image too large (%s bytes, max %s)", size, maxImageBytes);
+
+    ubyte[] data;
+    try
+        data = readBytes(resolved);
+    catch (Exception e)
+        return format("error: view_image: failed to read %s: %s", imagePath, e.msg);
+
+    if (ctx.images is null)
+        return "error: view_image tool is not available";
+    imageStashOf(ctx).items ~= StashedImage(
+        "data:" ~ *mime ~ ";base64," ~ Base64.encode(data).idup, question, imagePath);
+    return format(
+        "Image loaded: %s (%s KB). The image has been attached and will be visible "
+            ~ "on your next turn. Proceed to analyze it.",
+        baseName(resolved), size / 1024);
 }
 
 /// rename(2) first, copy+remove across filesystems.
@@ -2316,6 +2410,13 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
             "Override dirty scope protection. Use when the scope contains writes/commands "
                 ~ "and you're confident the summary captures them. Default false.", false),
     ], ["action"]));
+    list ~= functionTool("view_image",
+        "View an image file (PNG, JPEG, GIF, WebP, BMP).",
+        params([
+        "image_path": strProp("Path to the image file."),
+        "question": strProp(
+            "Optional question about the image. If omitted, describe what you see."),
+    ], ["image_path"]));
     if (commandsUnrestricted || resolvedCommands.length != 0)
     {
         list ~= functionTool(runCommandToolName, runCommandDescription(
@@ -2413,7 +2514,7 @@ enum pythonGateError = "error: run_python tool is not available in this "
 enum string[] baseTools = [
     "read_file", "read_multiple_files", "write_file", "edit_file", "delete_file",
     "list_files", "grep", "think", "todo", "outline", "fetch_url",
-    "snapshot",
+    "snapshot", "view_image",
 ];
 
 /++
@@ -2613,6 +2714,11 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
 
     case "fetch_url":
         return fetchTool(args, ctx);
+
+    case "view_image":
+        if (ctx.images is null)
+            return "error: view_image tool is not available";
+        return viewImage(args, ctx);
 
     case "snapshot":
         if (ctx.snapshot is null)
@@ -3403,5 +3509,45 @@ version (unittest)
         auto ctx = ToolContext.init;
         const reply = dispatch("mcp__s__t", parseJSON("{}"), ctx);
         assert(reply == "error: MCP tool 'mcp__s__t' called but no MCP manager is active");
+    }
+
+    @("view_image stashes an image and refuses everything else")
+    unittest
+    {
+        auto dir = scratchDir();
+        scope (exit) cleanupScratch(dir);
+        auto ctx = ToolContext(dir);
+        ctx.images = new ImageStash;
+
+        // Header bytes with a NUL in them, which is what read_file trips on.
+        write(buildPath(dir, "shot.png"), "\x89PNG\x00\x01\x02");
+        const hit = dispatch("view_image",
+            parseJSON(`{"image_path":"shot.png","question":"what colour?"}`), ctx);
+        assert(hit.startsWith("Image loaded: shot.png"), hit);
+        assert(ctx.images.items.length == 1);
+        assert(ctx.images.items[0].dataUrl.startsWith("data:image/png;base64,"));
+        assert(ctx.images.items[0].question == "what colour?");
+
+        // The same file on the read route points at this tool instead.
+        assert(dispatch("read_file", parseJSON(`{"file_path":"shot.png"}`), ctx)
+                == "error: shot.png is an image file. Use view_image to analyze it.");
+
+        assert(dispatch("view_image", parseJSON(`{"image_path":"missing.png"}`), ctx)
+                == "error: file not found: missing.png");
+        mkdirRecurse(buildPath(dir, "sub.png"));
+        assert(dispatch("view_image", parseJSON(`{"image_path":"sub.png"}`), ctx)
+                == "error: sub.png is a directory, not an image file");
+        write(buildPath(dir, "notes.txt"), "plain text");
+        const wrongExt = dispatch("view_image",
+            parseJSON(`{"image_path":"notes.txt"}`), ctx);
+        assert(wrongExt.startsWith("error: unsupported image format (.txt)"), wrongExt);
+        write(buildPath(dir, "empty.gif"), "");
+        assert(dispatch("view_image", parseJSON(`{"image_path":"empty.gif"}`), ctx)
+                == "error: image file is empty");
+        const noPath = dispatch("view_image", jobj(), ctx);
+        assert(noPath.startsWith("error:") && noPath.canFind("image_path"), noPath);
+        // A context that never created the stash answers like think/todo.
+        assert(dispatch("view_image", parseJSON(`{"image_path":"shot.png"}`),
+                ToolContext(dir)) == "error: view_image tool is not available");
     }
 }

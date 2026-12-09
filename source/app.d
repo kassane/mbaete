@@ -2,7 +2,7 @@
 module mbaete.app;
 
 import std.algorithm : canFind;
-import std.array : split;
+import std.array : join, split;
 import std.format : format;
 import std.json : JSONValue, parseJSON;
 import std.process : environment;
@@ -36,7 +36,8 @@ import mbaete.todo : TodoState;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
     loadContinue, loadInstructions, writeContinue;
 import mbaete.tracker : FileAccessTracker;
-import mbaete.tools : FilesMode, ToolContext, dispatch, expandTilde, realPathOf,
+import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
+    imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
     snapshotOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
@@ -178,6 +179,9 @@ int main(string[] args)
     // request pruning never drops the scratchpad or the checklist.
     ctx.thinking = new ThinkingState;
     ctx.todo = new TodoState;
+    // view_image parks its payload here; the loop attaches it after the
+    // batch that loaded it.
+    ctx.images = new ImageStash;
 
     // Skills load once: the catalog rides in the prompt and the tool
     // list, and every skill outside the project joins the read roots so
@@ -512,6 +516,7 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             view.toolResult(call.name, elapsed.peek, result);
             messages ~= toolChatMessage(call.name, result, call.id);
         }
+        injectImages(messages, imageStashOf(ctx));
     }
     view.error("warning: max turns reached, agent stopped.");
     return "";
@@ -543,6 +548,25 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     {
         if (!isRejectedRequest(e.status))
             throw e;
+        // An image in the prompt is the likeliest reason for a refusal:
+        // take it out once and send the same view again before cutting
+        // anything else. An image nobody has answered yet is replaced by
+        // the explanation, so the model knows it never saw one.
+        if (hasImageContent(messages) && isImageStrippableRejection(e.status))
+        {
+            if (imagePending(messages))
+                replaceLastImageMessage(messages, format(
+                        "[image] The provider rejected the request while the image "
+                            ~ "was attached, so it was removed and could not be "
+                            ~ "analyzed: HTTP %s. Inform the user; if the model does "
+                            ~ "not support image input, suggest a vision-capable model.",
+                        e.status));
+            stripImageContent(messages, imageStrippedNote);
+            view.error("model rejected the image, retrying without it");
+            auto withoutImages = fitRequest(messages, contextBudget);
+            report(withoutImages);
+            return provider.chat(withoutImages.messages, schemas);
+        }
         auto smaller = fitRequest(messages, contextBudget / contextRetryDivisor);
         if (estimateBytes(smaller.messages) == estimateBytes(request.messages))
             throw e; // nothing left to cut; the refusal would repeat
@@ -581,6 +605,27 @@ private void injectSnapshotHistory(ref ChatMessage[] messages, SnapshotState sna
     if (!injection.length && at < 0)
         return; // nothing to add and no stale injection to strip
     messages[0].content = ChatMessageContent(base ~ (injection.length ? marker ~ injection : ""));
+}
+
+/// Fold the images view_image staged into the history as one synthetic
+/// user turn. Runs after each tool batch, so the model sees them on its
+/// next request; an empty stash adds nothing.
+private void injectImages(ref ChatMessage[] messages, ImageStash stash)
+{
+    if (stash is null || !stash.items.length)
+        return;
+    string[] urls;
+    string[] questions;
+    foreach (const item; stash.items)
+    {
+        urls ~= item.dataUrl;
+        if (item.question.length)
+            questions ~= item.question;
+    }
+    const text = imageSyntheticPrefix ~ " "
+        ~ (questions.length ? join(questions, " ") : imageDefaultQuestion);
+    messages ~= userChatMessageWithImages(text, urls);
+    stash.items = null;
 }
 
 /// Dispatch one call. Malformed argument JSON becomes an error result the
