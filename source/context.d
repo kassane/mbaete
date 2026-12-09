@@ -2,7 +2,7 @@
 module mbaete.context;
 
 import std.format : format;
-import mbaete.tokens : truncateToTokens;
+import mbaete.tokens : messageBytes, truncateToTokens;
 import openai : ChatMessage, toolChatMessage;
 
 /++
@@ -60,7 +60,7 @@ size_t estimateBytes(const ChatMessage[] messages)
     size_t raw;
     foreach (const ref msg; messages)
     {
-        raw += msg.getAllTextContent().length + messageOverheadBytes;
+        raw += messageBytes(msg) + messageOverheadBytes;
         foreach (const call; msg.toolCalls)
             raw += call.function_.name.length + call.function_.arguments.length
                 + messageOverheadBytes;
