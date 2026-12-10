@@ -48,7 +48,7 @@ enum skillsCliCommand = "skills";
 private enum addCommand = "add";
 private enum deleteCommand = "delete";
 private enum listCommand = "list";
-private enum helpFlags = ["-h", "--help"];
+private static immutable string[] helpFlags = ["-h", "--help"];
 
 private enum gitBinary = "git";
 private enum gitMissingMsg =
@@ -75,7 +75,8 @@ private enum metaskillFileName = "SKILL.star";
 private enum collectionSep = '/';
 private enum refMarker = '#';
 private enum errorPrefix = "error: ";
-private enum urlSchemes = ["http://", "https://", "ssh://", "git://"];
+private static immutable string[] urlSchemes =
+    ["http://", "https://", "ssh://", "git://"];
 private enum sshPrefix = "git@";
 private enum httpsPrefix = "https://";
 
@@ -108,11 +109,13 @@ Options:
   --library  list or delete staged library entries instead of active skills
 `;
 
+/// libc chmod, imported for the scratch directory's mode.
 version (Posix) extern (C) int chmod(scope const(char)* path, uint mode);
 
 /// A user-facing failure: printed once, and the command exits non-zero.
 class SkillsCliError : Exception
 {
+    /// A message the command prints on its own, then exits non-zero.
     this(string msg)
     {
         super(msg);
@@ -682,7 +685,7 @@ private int stageCollection(const(string) collection, const(Candidate)[] candida
     foreach (const cand; candidates)
         copyTree(cand.path, buildPath(tmpColl, cand.name));
     writeOrigin(tmpColl, url, refSpec, commit);
-    atomicReplace(tmpColl, destColl);
+    cast(void) atomicReplace(tmpColl, destColl);
 
     string[] names;
     foreach (const cand; candidates)
@@ -1208,25 +1211,22 @@ version (unittest)
             ~ "\n---\n\nBody of " ~ name ~ ".\n");
     }
 
-    /// XDG_CONFIG_HOME pointed at a scratch tree for one test's scope,
-    /// and put back however the test ends.
-    private struct ScopedConfigHome
+    /// Point XDG_CONFIG_HOME at a scratch tree and hand back what it
+    /// was, for restoreConfigHome at the end of the test.
+    private string useConfigHome(const(string) xdg)
     {
-        private string saved;
+        const saved = environment.get(xdgConfigEnv);
+        environment[xdgConfigEnv] = xdg;
+        return saved;
+    }
 
-        this(const(string) xdg)
-        {
-            saved = environment.get(xdgConfigEnv);
-            environment[xdgConfigEnv] = xdg;
-        }
-
-        ~this()
-        {
-            if (saved.length)
-                environment[xdgConfigEnv] = saved;
-            else
-                environment.remove(xdgConfigEnv);
-        }
+    /// Put XDG_CONFIG_HOME back however the test ended.
+    private void restoreConfigHome(const(string) saved)
+    {
+        if (saved.length)
+            environment[xdgConfigEnv] = saved;
+        else
+            cast(void) environment.remove(xdgConfigEnv);
     }
 
     /// The library a by-name install reads from, plus the project it
@@ -1315,7 +1315,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         assert(runSkillsCliIn(f.project, ["add", "demo-skill"]) == 0);
         assert(isFile(buildPath(f.project, runtimeDirName, skillsDirName,
@@ -1327,7 +1328,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         const installed = buildPath(f.project, runtimeDirName, skillsDirName,
             "demo-skill", skillFileName);
@@ -1348,7 +1350,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         assert(runSkillsCliIn(f.project, ["add", "--global", "demo-skill"]) == 0);
         assert(isFile(buildPath(f.xdg, "mbaete", skillsDirName, "demo-skill",
@@ -1360,7 +1363,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         assert(runSkillsCliIn(f.project, ["add", "../../etc"]) == 1);
         assert(runSkillsCliIn(f.project, ["add", "--ref", "main", "demo-skill"]) == 1);
@@ -1372,7 +1376,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         assert(runSkillsCliIn(f.project, ["add", "demo-skill"]) == 0);
         assert(runSkillsCliIn(f.project, ["list"]) == 0);
@@ -1389,7 +1394,8 @@ version (unittest)
     {
         auto f = makeFixture();
         scope (exit) dropFixture(f);
-        auto home = ScopedConfigHome(f.xdg);
+        const savedXdg = useConfigHome(f.xdg);
+        scope (exit) restoreConfigHome(savedXdg);
         const skillsRoot = buildPath(f.project, runtimeDirName, skillsDirName);
 
         assert(runSkillsCliIn(f.project, ["add", "demo-skill"]) == 0);
@@ -1438,7 +1444,7 @@ version (unittest)
         mkdirRecurse(empty);
         bool refused;
         try
-            collectUrlCandidates(empty);
+            cast(void) collectUrlCandidates(empty);
         catch (SkillsCliError e)
         {
             refused = true;
@@ -1452,7 +1458,7 @@ version (unittest)
         symlink(clone, buildPath(linked, skillsDirName));
         refused = false;
         try
-            collectUrlCandidates(linked);
+            cast(void) collectUrlCandidates(linked);
         catch (SkillsCliError e)
         {
             refused = true;
@@ -1485,7 +1491,8 @@ version (unittest)
         const root = scratchDir();
         scope (exit) removeScratch(root);
         const xdg = buildPath(root, "xdg");
-        auto home = ScopedConfigHome(xdg);
+        const savedXdg = useConfigHome(xdg);
+        scope (exit) restoreConfigHome(savedXdg);
 
         const src = buildPath(root, "src");
         writeSkill(buildPath(src, skillsDirName, "staged-skill"),
@@ -1503,8 +1510,8 @@ version (unittest)
         // staged already: refusing to overwrite without --force
         bool refused;
         try
-            stageCollection("demo", candidates, "https://example.com/o/r",
-                "v1", "deadbeef", false);
+            cast(void) stageCollection("demo", candidates,
+                "https://example.com/o/r", "v1", "deadbeef", false);
         catch (SkillsCliError e)
         {
             refused = true;

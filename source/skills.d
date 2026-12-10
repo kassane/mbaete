@@ -38,6 +38,7 @@ enum uint maxSkillScanDepth = 3;
 enum skillFileName = "SKILL.md";
 enum skillsDirName = "skills";
 enum agentsDirName = ".agents";
+/// The staging area under the config dir; never discovered.
 enum libraryDirName = "library";
 enum useSkillToolName = "use_skill";
 enum skillMentionMarker = '$';
