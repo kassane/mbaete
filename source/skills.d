@@ -20,8 +20,9 @@ import mbaete.config : globalConfigDir, homeEnv, runtimeDirName;
 Skill discovery and activation for SKILL.md instruction packages: a
 compact catalog rides in the system prompt, `use_skill` loads one body
 on demand, and a `$name` mention in the newest user message activates
-its skill before the model's turn. Metaskills and the installer CLI are
-deferred, so a skill here is always a static document.
+its skill before the model's turn. The installer that fills these
+directories is `mbaete.skills_cli`; metaskills are deferred, so a skill
+here is always a static document.
 +/
 
 /// Body, description and name caps: a skill stays a catalog line plus a
@@ -37,6 +38,7 @@ enum uint maxSkillScanDepth = 3;
 enum skillFileName = "SKILL.md";
 enum skillsDirName = "skills";
 enum agentsDirName = ".agents";
+enum libraryDirName = "library";
 enum useSkillToolName = "use_skill";
 enum skillMentionMarker = '$';
 
@@ -383,6 +385,29 @@ private void scanSkillsDir(const(string) directory, const(string) baseResolved,
         else
             scanSkillsDir(dir, baseResolved, catalog, depth + 1);
     }
+}
+
+/// Active project skill directory: `<base>/.mbaete/skills/`.
+string projectSkillsDir(const(string) base)
+{
+    return buildPath(base, runtimeDirName, skillsDirName);
+}
+
+/// Active global skill directory: `<config>/skills/`.
+string globalSkillsDir()
+{
+    return buildPath(globalConfigDir(), skillsDirName);
+}
+
+/++
+Staging library for collections pulled from a URL:
+`<config>/library/skills/`, two levels deep. Discovery never scans it --
+it holds what was fetched until individual skills are installed into an
+active directory.
++/
+string skillsLibraryDir()
+{
+    return buildPath(globalConfigDir(), libraryDirName, skillsDirName);
 }
 
 /++

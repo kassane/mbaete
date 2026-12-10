@@ -267,6 +267,12 @@ string errorBlock(const(string) text, const bool color)
     return paint(ansiBold ~ ansiRed, stripControls(text), color);
 }
 
+/// Something went around the target: yellow, never red, and stripped.
+string warningBlock(const(string) text, const bool color)
+{
+    return paint(ansiBold ~ ansiYellow, stripControls(text), color);
+}
+
 /++
 Where one run reports itself, and how. Progress goes to progress
 (stderr in task mode, stdout in the REPL); the final answer is printed

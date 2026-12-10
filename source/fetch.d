@@ -299,8 +299,9 @@ private string hostOf(const string url)
 Refuse a URL before it is requested: http or https only, a host that
 parses, and every address it resolves to outside the network — except
 the loopback answers a localhost name asks for. Empty means fetchable.
+Shared with anything else that pulls a URL over http.
 +/
-private string checkUrlSafety(const string url)
+string checkUrlSafety(const string url)
 {
     const scheme = schemeOf(url);
     if (scheme != "http" && scheme != "https")

@@ -32,6 +32,7 @@ import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoo
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
+import mbaete.skills_cli : runSkillsCli, skillsCliCommand;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
@@ -114,6 +115,11 @@ private void drainQueuedInput(ref string[] pending, ref bool atEof)
 
 int main(string[] args)
 {
+    // Management commands are dispatched before the task parser, so a
+    // skill operation can never be mistaken for a task to run.
+    if (args.length >= 2 && args[1] == skillsCliCommand)
+        return runSkillsCli(args[2 .. $]);
+
     CliOptions opts;
     try
         opts = parseCli(args);

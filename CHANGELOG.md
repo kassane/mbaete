@@ -4,6 +4,14 @@
 
 Added:
 
+- `mbaete skills add|delete|list` (`source/skills_cli.d`) manages agent skills.
+  `add <URL>` shallow-clones a repository and installs what it finds, or stages the
+  whole collection in the library with `--global`; `add <name>` installs from the
+  library, with `--global`, `--force` and `--ref` (a branch, a tag, a commit, or
+  `url#ref`) alongside. A symlink anywhere in a candidate skill, or a name that
+  could climb out of its directory, stops the command before it reads or removes
+  anything, and a staged collection records the URL, ref and commit it came from.
+
 - `/remember <fact>` files a convention in the project `AGENTS.md` under
   `## Conventions`: a duplicate is skipped however it is written, a file
   without the section gains one, and a missing file is created with it.

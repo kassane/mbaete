@@ -237,6 +237,12 @@ Filesystem:
                           (repeatable)
   --add-dir-ro DIR        grant read-only access to an extra directory
                           (repeatable)
+
+Management commands:
+  mbaete skills add [--global] <name-or-URL>   install skills from a git URL or the library
+  mbaete skills delete [--global] <name>       remove an installed skill
+  mbaete skills list [--library]               list installed or staged skills
+  (run 'mbaete skills' for the full skills help)
 `;
 
 version (unittest)
@@ -403,6 +409,7 @@ version (unittest)
         assert(helpText.canFind("--files {none,some,all}"));
         assert(helpText.canFind("--temperature N"));
         assert(helpText.canFind("--sanitize-thinking"));
+        assert(helpText.canFind("mbaete skills add"));
         assert(parseCli(["mbaete", "-v"]).versionRequested);
         assert(parseCli(["mbaete", "--version"]).versionRequested);
         assert(parseCli(["mbaete", "--no-instructions"]).noInstructions);
