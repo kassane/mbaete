@@ -1,6 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.session;
 
+import std.algorithm : endsWith, startsWith;
 import std.array : join, split;
 import std.datetime : Clock, Date, DateTime;
 import std.file : exists, FileException, getSize, isDir, mkdirRecurse, readText, remove, timeLastModified, write;
@@ -9,7 +10,7 @@ import std.path : buildPath, dirName, relativePath;
 import std.process : environment;
 import std.regex : regex, replace;
 import std.stdio : File, stderr;
-import std.string : indexOf, replace, strip;
+import std.string : indexOf, replace, strip, toLower;
 import std.utf : UTFException, validate;
 
 import mir.algebraic : optionalMatch;
@@ -415,6 +416,120 @@ InstructionSet loadInstructions(const(string) baseDir, const(string) configDir, 
 ")));
     set.text = renderInstructions(set.sources);
     return set;
+}
+
+/// The REPL command that files a convention in the project AGENTS.md.
+enum rememberCommand = "/remember";
+
+/// The section a remembered convention lands under.
+private enum conventionsHeading = "## Conventions";
+
+/// What a `/remember` tells the user, and whether the file changed.
+struct RememberResult
+{
+    string message;
+    bool isError;
+}
+
+/++
+File one convention in the project AGENTS.md under `## Conventions`: a
+normalized twin is skipped instead of written twice, a file without the
+section gains one, and a missing file is created with it. Only a write
+that landed claims "Added".
++/
+RememberResult rememberConvention(const(string) baseDir, const(string) text)
+{
+    auto fact = text.strip;
+    if (fact.startsWith("-"))
+        fact = fact[1 .. $].strip;
+    if (!fact.length)
+        return RememberResult("usage: " ~ rememberCommand ~ " <fact>", true);
+    auto path = buildPath(baseDir, agentsFileName);
+    const bullet = "- " ~ fact ~ "\n";
+    if (!exists(path))
+    {
+        write(path, conventionsHeading ~ "\n\n" ~ bullet);
+        return RememberResult("Created AGENTS.md with: " ~ fact, false);
+    }
+    auto content = readText(path);
+    const section = headingEnd(content, conventionsHeading);
+    if (section < 0)
+    {
+        // No section to file it under: add one rather than refuse, so a
+        // hand-written file with no headings still takes the fact.
+        auto updated = content;
+        if (updated.strip.length)
+        {
+            if (!updated.endsWith("\n"))
+                updated ~= "\n";
+            updated ~= "\n"; // a blank line before the new section
+        }
+        updated ~= conventionsHeading ~ "\n\n" ~ bullet;
+        write(path, updated);
+        return RememberResult("Added to AGENTS.md: " ~ fact, false);
+    }
+    const end = sectionEnd(content, section);
+    const twin = normalizedFact(fact);
+    foreach (line; split(content[section .. end], "\n"))
+    {
+        const entry = line.strip;
+        if (entry.startsWith("-") && normalizedFact(entry) == twin)
+            return RememberResult("Already in AGENTS.md, skipping.", false);
+    }
+    // The bullet joins the end of the section body, on its own line.
+    const ownLine = end > 0 && content[end - 1] != '\n' ? "\n" : "";
+    write(path, content[0 .. end] ~ ownLine ~ bullet ~ content[end .. $]);
+    return RememberResult("Added to AGENTS.md: " ~ fact, false);
+}
+
+/++
+Offset just past the line that reads exactly `heading`, or -1 when the
+file has none. Trailing blanks on that line stay outside the section.
++/
+private ptrdiff_t headingEnd(const(string) text, const(string) heading)
+{
+    size_t from;
+    while (from <= text.length)
+    {
+        const eol = indexOf(text[from .. $], '\n');
+        const end = eol < 0 ? text.length : from + cast(size_t) eol;
+        if (text[from .. end].strip == heading)
+            return cast(ptrdiff_t) end;
+        if (eol < 0)
+            break;
+        from = end + 1;
+    }
+    return -1;
+}
+
+/++
+Offset where the section starting at `from` ends: the start of the next
+`## ` heading, or the end of the file.
++/
+private size_t sectionEnd(const(string) text, const size_t from)
+{
+    size_t lineStart = from;
+    while (lineStart < text.length)
+    {
+        const eol = indexOf(text[lineStart .. $], '\n');
+        const end = eol < 0 ? text.length : lineStart + cast(size_t) eol;
+        if (lineStart > from && text[lineStart .. end].startsWith("## "))
+            return lineStart;
+        if (eol < 0)
+            break;
+        lineStart = end + 1;
+    }
+    return text.length;
+}
+
+/// A convention as the duplicate check compares it: no bullet marker,
+/// one space per run of whitespace, lower case.
+private string normalizedFact(const(string) text)
+{
+    auto entry = text.strip;
+    while (entry.startsWith("-"))
+        entry = entry[1 .. $].strip;
+    return split(entry).join(" ").toLower;
 }
 
 /// The built-in prompt. What a run must also know about itself is
@@ -826,6 +941,91 @@ version (unittest)
         assert(locked.canFind(runtimeDirName ~ "/"));
         assert(buildSystemPrompt("", FilesMode.unrestricted).canFind("unrestricted"));
     }
+    @("/remember creates AGENTS.md with the fact under Conventions")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        auto said = rememberConvention(tmp, "always run dub test");
+        assert(!said.isError);
+        assert(said.message == "Created AGENTS.md with: always run dub test");
+        const text = readText(buildPath(tmp, agentsFileName));
+        assert(text.canFind(conventionsHeading));
+        assert(text.canFind("- always run dub test\n"));
+    }
+
+    @("/remember files the fact at the end of the Conventions section")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        const path = buildPath(tmp, agentsFileName);
+        write(path, "## Conventions\n\n- use ldc2\n\n## License\nApache-2.0\n");
+        auto said = rememberConvention(tmp, "commit each slice");
+        assert(!said.isError);
+        assert(said.message == "Added to AGENTS.md: commit each slice");
+        const text = readText(path);
+        // The bullet joins the end of the section body: straight after
+        // the last entry's line, before the next heading.
+        assert(text.canFind("- use ldc2\n\n- commit each slice\n## License"));
+    }
+
+    @("/remember joins a file that does not end in a newline")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        const path = buildPath(tmp, agentsFileName);
+        write(path, "## Conventions\n- old fact");
+        auto said = rememberConvention(tmp, "new fact");
+        assert(!said.isError);
+        assert(readText(path) == "## Conventions\n- old fact\n- new fact\n");
+    }
+
+    @("/remember skips a duplicate however it is written")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        const path = buildPath(tmp, agentsFileName);
+        write(path, "## Conventions\n\n- Use  LDC2\n");
+        auto said = rememberConvention(tmp, "use ldc2");
+        assert(!said.isError);
+        assert(said.message == "Already in AGENTS.md, skipping.");
+        assert(readText(path) == "## Conventions\n\n- Use  LDC2\n",
+            "a skipped duplicate leaves the file alone");
+    }
+
+    @("/remember adds the section when the file has none")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        const path = buildPath(tmp, agentsFileName);
+        write(path, "just a note\n");
+        auto said = rememberConvention(tmp, "keep notes short");
+        assert(!said.isError);
+        const text = readText(path);
+        assert(text.canFind("just a note"));
+        assert(text.canFind(conventionsHeading ~ "\n\n- keep notes short"));
+    }
+
+    @("/remember needs a fact")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        auto said = rememberConvention(tmp, "  -  ");
+        assert(said.isError);
+        assert(said.message == "usage: /remember <fact>");
+    }
+
 
     @("the resume block rides last, after the date")
     unittest

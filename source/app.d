@@ -35,7 +35,8 @@ import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkil
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
 import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
-    loadContinue, loadInstructions, writeContinue;
+    loadContinue, loadInstructions, rememberConvention, rememberCommand,
+    writeContinue;
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
@@ -408,6 +409,20 @@ int main(string[] args)
         auto question = line.strip;
         if (!question.length)
             continue;
+        // The first word decides: a command we have runs here and never
+        // reaches the model, anything else is a task, so a path or a
+        // sentence that opens with "/" still goes through.
+        const words = question.split;
+        if (words[0] == rememberCommand)
+        {
+            const said = rememberConvention(ctx.baseDir,
+                question[words[0].length .. $].strip);
+            if (said.isError)
+                stderr.writeln(errorBlock(said.message, colorFor(stderr)));
+            else
+                stdout.writeln(answerBlock(said.message, colorFor(stdout)));
+            continue;
+        }
         if (!echoedOnStdout)
             stdout.writeln(promptEcho(question, colorFor(stdout)));
 

@@ -4,6 +4,10 @@
 
 Added:
 
+- `/remember <fact>` files a convention in the project `AGENTS.md` under
+  `## Conventions`: a duplicate is skipped however it is written, a file
+  without the section gains one, and a missing file is created with it.
+
 - Credential masking on the way to the provider (`--encrypt-secrets`,
   `source/secrets.d`): a GitHub PAT, an OpenAI or Anthropic key, an AWS or
   Slack token and two dozen more shapes are replaced by a fake that keeps
