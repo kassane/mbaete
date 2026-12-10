@@ -61,6 +61,12 @@ struct CliOptions
     string[] skillsDirs;
     /// Turn off the read-before-write guard on existing files.
     bool noReadGuard;
+    /// Mask recognized credential tokens before they reach the provider.
+    bool encryptSecrets;
+    /// Send them in the clear; this beats every other source.
+    bool noEncryptSecrets;
+    /// Persistent 256-bit key for the masks, hex-encoded.
+    string encryptSecretsKey;
     /// Which command mode the session runs in; see the commands* enums.
     string commands = commandsAll;
     /// Report the version and exit.
@@ -108,6 +114,12 @@ CliOptions parseCli(string[] args)
             "skills-dir", "extra skills directory (repeatable)", &opts.skillsDirs,
             "no-read-guard", "allow overwriting files that were never read",
             &opts.noReadGuard,
+            "encrypt-secrets", "mask credential tokens before they reach the provider",
+            &opts.encryptSecrets,
+            "no-encrypt-secrets", "send credential tokens to the provider in the clear",
+            &opts.noEncryptSecrets,
+            "encrypt-secrets-key", "persistent 256-bit key for the masks (hex)",
+            &opts.encryptSecretsKey,
             "commands", "command execution: all, none, or a comma-separated "
                 ~ "whitelist", &opts.commands,
             "max-output-kb", "size cap in KB for tool output sent to the model",
@@ -187,6 +199,15 @@ Provider and model:
   --base-url BASE_URL     server base URL (overrides config)
   --api-key API_KEY       API key for the provider (overrides env and config)
   --temperature N         sampling temperature (overrides config)
+
+Secrets:
+  --encrypt-secrets       mask credential tokens before they reach the
+                          provider; a fake keeps the token's shape
+  --no-encrypt-secrets    send them in the clear, whatever the config says
+  --encrypt-secrets-key HEX
+                          persistent 256-bit key for the masks (default:
+                          a fresh random key per run); implies
+                          --encrypt-secrets
 
 Agent:
   --max-turns N           maximum agent loop iterations (default: 200)
@@ -334,6 +355,14 @@ version (unittest)
         assert(parseCli(["m", "--no-read-guard"]).noReadGuard);
         assert(!parseCli(["m"]).noReadGuard);
         assert(helpText.canFind("--no-read-guard"));
+    }
+
+    @("the secrets flags are documented")
+    unittest
+    {
+        assert(helpText.canFind("--encrypt-secrets"));
+        assert(helpText.canFind("--no-encrypt-secrets"));
+        assert(helpText.canFind("--encrypt-secrets-key HEX"));
     }
 
     @("cli maps the mcp flags")

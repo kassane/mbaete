@@ -2,6 +2,7 @@
 module mbaete.config;
 
 import std.algorithm : sort;
+import std.array : join;
 import std.file : exists, readText;
 import std.path : buildNormalizedPath, buildPath;
 import std.process : environment;
@@ -10,6 +11,7 @@ import std.format : format;
 import std.json : JSONException, JSONType, JSONValue, parseJSON;
 import toml;
 import mbaete.context : defaultContextWindow;
+import mbaete.secrets : SecretPattern, encryptKeyEnv;
 import mbaete.mcp : McpServerConfig, McpTransport, parseMcpServers,
     parseMcpServersJson;
 
@@ -83,6 +85,14 @@ struct Config
     string[] skillsDir;
     /// Turn off the read-before-write guard; --no-read-guard too.
     bool noReadGuard;
+    /// Mask recognized credential tokens before they reach the provider.
+    bool encryptSecrets;
+    /// Persistent 256-bit key, hex-encoded; empty means a fresh random one.
+    string encryptSecretsKey;
+    /// Non-secret string that diversifies the masks for a given key.
+    string encryptSecretsTweak;
+    /// Credential shapes on top of the built-in ones.
+    SecretPattern[] encryptSecretPatterns;
 }
 
 /++
@@ -102,6 +112,8 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
         parseIfExists(buildPath(cfg.configDir, configFileName)),
         parseIfExists(buildPath(findProjectRoot(baseDir), projectConfigFileName)),
     ];
+    // The config file set `encrypt_secrets` itself, so it had the say.
+    bool encryptSecretsSeen;
     foreach (i, table; tables)
     {
         const fromProject = i == 1;
@@ -153,6 +165,21 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
             case "no_read_guard":
                 cfg.noReadGuard = boolValue(key, value);
                 break;
+            case "encrypt_secrets":
+                cfg.encryptSecrets = boolValue(key, value);
+                encryptSecretsSeen = true;
+                break;
+            case "encrypt_secrets_key":
+                if (fromProject)
+                    break; // nor a key the masks would be built from
+                cfg.encryptSecretsKey = textValue(key, value);
+                break;
+            case "encrypt_secrets_tweak":
+                cfg.encryptSecretsTweak = textValue(key, value);
+                break;
+            case "encrypt_secrets_patterns":
+                cfg.encryptSecretPatterns = parseSecretPatterns(value);
+                break;
             case "temperature":
                 cfg.temperature = numValue(key, value);
                 break;
@@ -169,6 +196,17 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
             }
         }
     }
+    // Precedence is the command line's, then the environment's, then the
+    // file's: a key in the environment replaces a configured one and turns
+    // the feature on, because a key nobody reads protects nothing.
+    const fromEnv = environment.get(encryptKeyEnv);
+    if (fromEnv.length)
+    {
+        cfg.encryptSecretsKey = fromEnv;
+        cfg.encryptSecrets = true;
+    }
+    else if (!encryptSecretsSeen && cfg.encryptSecretsKey.length)
+        cfg.encryptSecrets = true; // the file configured a key but not the switch
     mergeMcpJson(cfg.mcpServers, mcpJsonPath, findProjectRoot(baseDir));
     sort!((a, b) => a.name < b.name)(cfg.mcpServers);
     return cfg;
@@ -252,6 +290,63 @@ private bool boolValue(scope const(string) key, ref const TOMLValue value)
     enforce(value.type == TOML_TYPE.TRUE || value.type == TOML_TYPE.FALSE,
         format("%s: expected a boolean", key));
     return value.boolean;
+}
+
+/++
+The `encrypt_secrets_patterns` array: every entry a table carrying a name,
+a prefix and a body regex, the three fields a shape is built from.
++/
+private SecretPattern[] parseSecretPatterns(ref const TOMLValue value)
+{
+    enforce(value.type == TOML_TYPE.ARRAY,
+        "encrypt_secrets_patterns: expected an array of tables");
+    SecretPattern[] patterns;
+    foreach (i, item; value.array)
+    {
+        enforce(item.type == TOML_TYPE.TABLE,
+            format("encrypt_secrets_patterns[%s]: expected a table", i));
+        SecretPattern pattern;
+        bool sawName, sawPrefix, sawBody;
+        foreach (key, field; item.table)
+        {
+            // Name an unknown key before anything else: a key we do not
+            // know has no type we care about, and a numeric one would
+            // otherwise be reported as a mistyped field we do accept.
+            if (key != "name" && key != "prefix" && key != "body_regex")
+                throw new Exception(format(
+                        "encrypt_secrets_patterns[%s]: unknown key '%s'", i, key));
+            enforce(field.type == TOML_TYPE.STRING,
+                format("encrypt_secrets_patterns[%s]: %s must be a string", i, key));
+            switch (key)
+            {
+            case "name":
+                pattern.name = field.str.idup;
+                sawName = true;
+                break;
+            case "prefix":
+                pattern.prefix = field.str.idup;
+                sawPrefix = true;
+                break;
+            case "body_regex":
+                pattern.bodyRegex = field.str.idup;
+                sawBody = true;
+                break;
+            default:
+                assert(0, "the guard above only lets known keys through");
+            }
+        }
+        string[] absent;
+        if (!sawName)
+            absent ~= "name";
+        if (!sawPrefix)
+            absent ~= "prefix";
+        if (!sawBody)
+            absent ~= "body_regex";
+        enforce(absent.length == 0, format(
+                "encrypt_secrets_patterns[%s]: missing %s", i, absent.join(", ")));
+        patterns ~= pattern;
+    }
+    return patterns;
 }
 
 /// Every string in an array of strings; one bad element names the key.

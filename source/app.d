@@ -26,6 +26,7 @@ import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, 
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
+import mbaete.secrets : SecretShield;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.provider;
@@ -154,6 +155,29 @@ int main(string[] args)
             : cfg.baseUrl,
         opts.apiKey.length ? opts.apiKey : cfg.apiKey);
     provider.temperature = pickTemperature(opts.temperature, cfg.temperature);
+    // Opt-in, in precedence order: --no-encrypt-secrets beats everything,
+    // then the flag, then whatever loadConfig resolved (environment over
+    // config file). A key from any source implies the feature, because a
+    // key nobody reads protects nothing.
+    try
+    {
+        const encryptOn = opts.noEncryptSecrets ? false
+            : opts.encryptSecrets || cfg.encryptSecrets
+                || opts.encryptSecretsKey.length;
+        if (encryptOn)
+            provider.shield = new SecretShield(opts.encryptSecretsKey.length
+                    ? opts.encryptSecretsKey : cfg.encryptSecretsKey,
+                cfg.encryptSecretsTweak, cfg.encryptSecretPatterns);
+    }
+    catch (Exception e)
+    {
+        // Key and pattern text is file- or flag-controlled: one clean line.
+        stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+        return 1;
+    }
+    scope (exit) // at function level: the key dies with the run
+        if (provider.shield !is null)
+            provider.shield.destroy();
     // Either source turns the aggressive sanitizer on; the light head pass
     // always runs inside runTurns.
     const cleanThinking = pickSanitize(opts.sanitizeThinking, cfg.sanitizeThinking);

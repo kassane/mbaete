@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- Credential masking on the way to the provider (`--encrypt-secrets`,
+  `source/secrets.d`): a GitHub PAT, an OpenAI or Anthropic key, an AWS or
+  Slack token and two dozen more shapes are replaced by a fake that keeps
+  the token's prefix and its length, so the model reasons about a
+  plausible token and the provider never reads the real one. Only the
+  ciphertext this session emitted is put back on the way in, so a
+  token-shaped string the model invents passes through untouched; the
+  history keeps the real values and the response cache stays off while a
+  shield is up. The key comes from `--encrypt-secrets-key` or
+  `MBAETE_ENCRYPT_KEY` (64 hex digits) and otherwise is a fresh 256-bit
+  one dropped when the run ends. `--no-encrypt-secrets` sends them in
+  the clear whatever the config says; a key from any source turns the
+  feature on, and `MBAETE_ENCRYPT_KEY` outranks the config file.
+  `encrypt_secrets`,
+  `encrypt_secrets_key`, `encrypt_secrets_tweak` and
+  `[[encrypt_secrets_patterns]]` configure it from the config file. The
+  two shapes recognized by entropy rather than by shape are not ported.
+
 ## 0.4.1 (2026-12-09)
 
 Added:

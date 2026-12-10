@@ -52,7 +52,17 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; spinners, animated gradients and markdown rendering pending a live display and a renderer)
 - `tokens.py` (tiktoken) -> `source/tokens.d` (byte fallback only, `encoderIsFallback`); vendor cl100k data when real counts are wanted; instruction admission stays advisory while the byte fallback is the only encoder
-- Deferred: `a2a_*`, `acp_server`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono), `secrets.py` (fast_cipher)
+- `secrets.py` -> `source/secrets.d` (SecretShield: 26 built-in credential
+  shapes plus `[[encrypt_secrets_patterns]]`, an HMAC-SHA256 fake that keeps
+  the token's prefix and length, a provenance registry so only ciphertext
+  this session emitted is reversed on the way in, the response cache off
+  while a shield is up, key from `--encrypt-secrets-key` /
+  `MBAETE_ENCRYPT_KEY` / a fresh 256-bit one dropped at run end;
+  `--no-encrypt-secrets` beats every source, a key implies the feature,
+  and the environment outranks the config file. The two
+  entropy-heuristic shapes are not ported, and the report and reviewer
+  paths that consume the key wait on those tools)
+- Deferred: `a2a_*`, `acp_server`, `audit.py`, metaskills (starlark-go), sandbox (AgentFS/nono)
 - `mcp_client` -> `source/mcp.d` (stdio and streamable-HTTP transports done: config gate, handshake, namespaced calls, `.mbaete/mcp.json` + `--mcp-config`, spill-to-file, roots, schema flattening; `sse` declared but skipped at connect)
 - `skills.py` (SKILL.md progressive disclosure) -> `source/skills.d`: discovery precedence, system-prompt catalog, `use_skill`, `$name` mentions, `--no-skills`/`--skills-dir` done; `skills_cli.py` installer and metaskills deferred
 - `tracker.py` (read-before-write guard) -> `source/tracker.d`: `FileAccessTracker` records reads/writes and refuses an overwrite of an unread file, wired into read_file/read_multiple_files/write_file/edit_file/delete_file with `--no-read-guard`/`no_read_guard`; batch reads stage per file and fold in through `absorb` only when the section is emitted

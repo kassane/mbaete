@@ -14,6 +14,7 @@ import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
 import mbaete.cache : CacheException, CacheHit, LLMCache;
+import mbaete.secrets : SecretShield;
 
 /// The socket a request is blocked on, -1 when none is in flight.
 private int requestSocket = -1;
@@ -90,6 +91,9 @@ struct Provider
     double temperature = defaultTemperature;
     /// Response cache; null means every turn goes to the network.
     LLMCache cache;
+    /// Masks credential tokens on the way out and undoes them on the way
+    /// in; null sends everything in the clear and reads everything back.
+    SecretShield shield;
 
     /// Empty overrides fall back to env vars, then local defaults; idup
     /// stores immutable copies that legally escape the scope parameters.
@@ -107,15 +111,19 @@ struct Provider
     +/
     ChatReply chat(scope ChatMessage[] messages, JSONValue toolsJson = JSONValue.init)
     {
+        // A shielded turn masks the tokens on a copy: the caller's history
+        // keeps the real values, the provider sees the fakes.
+        auto payload = shield is null ? messages.dup : shield.encryptMessages(messages);
         auto requestJson = serializeJson(
-            chatCompletionRequest(model, messages.dup, maxTokens, temperature));
+            chatCompletionRequest(model, payload, maxTokens, temperature));
         auto request = parseJSON(requestJson);
         if (toolsJson.type == JSONType.array)
             request["tools"] = toolsJson;
 
         // A vision request never touches the cache: its key and its row
         // would both carry the base64 payload.
-        const cacheable = requestJson.indexOf(imageContentMarker) < 0;
+        const cacheable = shield is null
+            && requestJson.indexOf(imageContentMarker) < 0;
 
         // A broken cache must not brick a run: a failed lookup, like a
         // miss, falls through to the network.
@@ -162,8 +170,20 @@ struct Provider
                 }
             }
         }
-        return parseReply(value);
+        auto reply = parseReply(value);
+        if (shield !is null)
+            decryptReply(shield, reply);
+        return reply;
     }
+}
+
+/// Put the real values back into a reply, so tool dispatch and the
+/// history see what the model was actually handed.
+private void decryptReply(SecretShield shield, ref ChatReply reply)
+{
+    reply.content = shield.reverseKnown(reply.content);
+    foreach (ref call; reply.toolCalls)
+        call.arguments = shield.reverseKnown(call.arguments);
 }
 
 /++
