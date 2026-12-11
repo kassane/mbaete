@@ -4,6 +4,13 @@
 
 Added:
 
+- Tab completes at the prompt (`source/completer.d`): a line opening with `/`
+  completes its command, a `$skill` mention at the end completes against the
+  discovered catalog, one match takes its place and several put their shared
+  prefix in first. When nothing more can be typed the matches stand under the
+  line with what they do beside them, clipped to the terminal so they cannot
+  wrap, and the next key clears them away with the rest of the drawing.
+
 - The prompt handles some lines itself (`source/input.d`): `/help` lists what
   the registry holds, `/clear` and `/new` reset the conversation and take the
   resume file with them, `/status` and `/tools` report the session, `/exit` and

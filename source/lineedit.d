@@ -18,13 +18,14 @@ relies on.
 import std.algorithm : canFind;
 import std.format : format;
 import std.path : buildPath, dirName;
-import std.string : splitLines;
+import std.string : indexOf, splitLines;
 
 import std.file : exists, mkdirRecurse, readText;
 import std.stdio : File;
 
+import mbaete.completer : Completion, commonPrefix;
 import mbaete.config : runtimeDirName;
-import mbaete.sanitize : stripEscapes;
+import mbaete.sanitize : stripControls, stripEscapes;
 import mbaete.ui : hintLine;
 
 import core.stdc.errno : EINTR, errno;
@@ -133,6 +134,7 @@ private enum Key
     killWord,
     searchStart, /// ^R: look back through what was typed before
     searchCancel, /// ^G: give up a search and put the draft back
+    tab, /// Tab: what the line could become
     eof, /// ^D: delete forward, or end the read when the line is empty
     signalled, /// a signal interrupted the wait
 }
@@ -180,6 +182,13 @@ private struct EditBuffer
     {
         text = text[0 .. cursor] ~ s ~ text[cursor .. $];
         cursor += s.length;
+    }
+
+    /// Put `s` where [from .. to) sits and leave the cursor after it.
+    private void replace(const size_t from, const size_t to, const(string) s)
+    {
+        text = text[0 .. from] ~ s ~ text[to .. $];
+        cursor = from + s.length;
     }
 
     private void backspace()
@@ -380,6 +389,8 @@ private Press decodeControl(const char b)
         return Press(Key.enter);
     case 0x0A:
         return Press(Key.newline);
+    case 0x09:
+        return Press(Key.tab);
     case 0x7F, 0x08:
         return Press(Key.backspace);
     case 0x01:
@@ -610,6 +621,10 @@ struct LineReader
     private char[] backlog; /// keys that arrived alongside a sequence
     private string historyFile;
 
+    /// What Tab offers: the candidates for the text typed so far. The
+    /// driver sets it; null leaves Tab with nothing to do.
+    Completion[] delegate(const(char)[] before) completer;
+
     /// Load the history file and remember where to write it back.
     this(const(string) historyFile)
     {
@@ -716,6 +731,10 @@ struct LineReader
             case Key.down:
                 if (history.newer(buf))
                     refresh();
+                break;
+
+            case Key.tab:
+                tabComplete();
                 break;
 
             case Key.searchStart:
@@ -828,6 +847,78 @@ struct LineReader
         }
     }
 
+    /++
+    Tab: what the line could become. One candidate takes its place,
+    several put their shared prefix in first, and when no more can be
+    typed the candidates stand under the line until the next key.
+    +/
+    private void tabComplete()
+    {
+        if (completer is null)
+            return;
+        const before = buf.text[0 .. buf.cursor];
+        const options = completer(before);
+        if (!options.length)
+            return;
+        if (options.length == 1)
+        {
+            apply(options[0]);
+            refresh();
+            return;
+        }
+        string common = options[0].text;
+        foreach (const option; options[1 .. $])
+            common = commonPrefix(common, option.text);
+        // Every candidate starts with what is typed, so `common` only
+        // carries something new when it runs past the typed part.
+        if (common.length > options[0].back)
+        {
+            apply(Completion(options[0].back, common, null));
+            refresh();
+            return;
+        }
+        showCandidates(options);
+    }
+
+    /// Put the candidate where the typed part of the line sits.
+    private void apply(const Completion option)
+    {
+        buf.replace(buf.cursor - option.back, buf.cursor, option.text);
+    }
+
+    /++
+    What Tab found, under the line: one candidate per row, clipped to
+    the terminal so a row never wraps. `hwRow` counts these rows too,
+    so the next key clears them away with the rest of the drawing.
+    +/
+    private void showCandidates(const(Completion)[] options)
+    {
+        const cols = terminalColumns();
+        const last = toDrawingEnd();
+        string draw = "\n";
+        foreach (const option; options)
+            draw ~= candidateRow(option, cols) ~ "\n";
+        sink.write(draw);
+        sink.flush();
+        hwRow = last + 1 + options.length;
+    }
+
+    /// One row of the list: the candidate, then what it does.
+    private string candidateRow(const Completion option, const size_t cols)
+    {
+        string text = option.text;
+        if (option.display.length)
+            text ~= "  " ~ option.display;
+        const nl = text.indexOf('\n');
+        if (nl >= 0)
+            text = text[0 .. nl]; // a description that runs on still holds one row
+        text = stripControls(stripEscapes(text));
+        const limit = cols > 1 ? cols - 1 : 1;
+        if (text.length > limit)
+            text = text[0 .. runeStart(text, limit)];
+        return text;
+    }
+
     /// Hand the line over: the drawing ends on its own row unless the
     /// read was EOF (the caller prints that newline), and a submitted
     /// line joins the history it will be recalled from.
@@ -936,6 +1027,15 @@ struct LineReader
     /// at the left margin instead of inside the line.
     private void finishLine()
     {
+        toDrawingEnd();
+        sink.write("\n");
+        sink.flush();
+    }
+
+    /// Move the cursor to the end of the drawing; the row it lands on,
+    /// counting the drawing's first row as zero.
+    private size_t toDrawingEnd()
+    {
         const cols = terminalColumns();
         const drawn = prefixPlain.length;
         const end = locate(prefixPlain, buf.text, drawn + buf.text.length,
@@ -950,9 +1050,9 @@ struct LineReader
         draw ~= "\r";
         if (end.col > 0)
             draw ~= format("\x1b[%dC", end.col);
-        draw ~= "\n";
         sink.write(draw);
         sink.flush();
+        return end.row;
     }
 
     // -- reading --
@@ -1280,4 +1380,22 @@ newline`;
         assert(inputHistoryPath("/repo") == buildPath("/repo",
                 runtimeDirName, inputHistoryFileName));
     }
+}
+
+@("a candidate takes the place of what was typed")
+unittest
+{
+    EditBuffer buf;
+    buf.reset("/he");
+    buf.replace(0, buf.cursor, "/help");
+    assert(buf.text == "/help" && buf.cursor == 5);
+
+    buf.reset("load $al");
+    buf.replace(6, buf.cursor, "alpha");
+    assert(buf.text == "load $alpha" && buf.cursor == 11);
+
+    // The cursor sat in the middle: the rest of the line survives.
+    buf.reset("load $al now");
+    buf.replace(6, 8, "alpha");
+    assert(buf.text == "load $alpha now" && buf.cursor == 11);
 }

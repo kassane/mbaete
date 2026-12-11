@@ -8,7 +8,7 @@ import std.file : dirEntries, exists, getcwd, isDir, isFile, readText, SpanMode;
 import std.format : format;
 import std.path : absolutePath, baseName, buildNormalizedPath, buildPath;
 import std.process : environment;
-import std.string : indexOf, strip;
+import std.string : indexOf, lastIndexOf, strip;
 import std.uuid : randomUUID;
 
 import mir.algebraic : optionalMatch;
@@ -715,6 +715,44 @@ string[] extractSkillMentions(const(string) text, const(SkillInfo[string]) catal
         i = end;
     }
     return mentioned;
+}
+
+/++
+The partial skill name being typed at the end of `text`, under the
+same boundary rules `extractSkillMentions` applies: the marker sits on
+a word boundary and the name is `[a-z0-9-]`, never opening on a dash.
+Null when the cursor is not in a mention, an empty string when only
+the marker is typed, which offers the whole catalog.
++/
+string findSkillPrefix(const(string) text)
+{
+    const dollar = text.lastIndexOf(skillMentionMarker);
+    if (dollar < 0)
+        return null;
+    if (dollar > 0 && isWordByte(text[dollar - 1]))
+        return null;
+    const partial = text[dollar + 1 .. $];
+    if (!partial.length)
+        return "";
+    if (!isNameStart(partial[0]))
+        return null;
+    foreach (const c; partial)
+        if (!isNameChar(c))
+            return null;
+    return partial;
+}
+
+@("a $skill mention at the end is the partial name")
+unittest
+{
+    assert(findSkillPrefix("$se") == "se");
+    assert(findSkillPrefix("$") == "");
+    assert(findSkillPrefix("") is null);
+    assert(findSkillPrefix("a$se") is null); // the marker sits in a word
+    assert(findSkillPrefix("use $-x") is null); // never opens on a dash
+    assert(findSkillPrefix("$se-") == "se-"); // a trailing dash is typed
+    assert(findSkillPrefix("$SE") is null); // names are lowercase
+    assert(findSkillPrefix("load $se now") is null); // it runs past the end
 }
 
 /++

@@ -21,6 +21,7 @@ import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
 import mbaete.command : resolveCommands, runCommandCall, runShellToolName;
+import mbaete.completer : completions;
 import mbaete.snapshot : SnapshotState;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
@@ -528,7 +529,10 @@ int main(string[] args)
     // project has already typed.
     LineReader reader;
     if (interactive)
+    {
         reader = LineReader(inputHistoryPath(ctx.baseDir));
+        reader.completer = (const(char)[] before) => completions(before, skills);
+    }
     if (interactive)
     {
         sigaction_t act;
