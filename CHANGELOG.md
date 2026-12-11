@@ -4,6 +4,14 @@
 
 Added:
 
+- The prompt handles some lines itself (`source/input.d`): `/help` lists what
+  the registry holds, `/clear` and `/new` reset the conversation and take the
+  resume file with them, `/status` and `/tools` report the session, `/exit` and
+  `/quit` leave, `/remember <fact>` files a convention, and `!! <command>` runs
+  a shell and prints its output without asking the model. The first line of a
+  multiline input names the command and the rest becomes its argument, and a
+  name the registry does not have is refused rather than passed on as a task.
+
 - The interactive prompt reads through a raw-mode line editor
   (`source/lineedit.d`): the cursor moves over whole characters, ^A/^E/^K/^U/^W
   edit around it, Up and Down walk back through `input_history` (500 lines in

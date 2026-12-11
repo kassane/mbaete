@@ -43,6 +43,14 @@ class FileAccessTracker
                 writtenFiles[path] = true;
     }
 
+    /// Forget every file this session has seen, as a conversation reset
+    /// does: the guard starts over with the messages it kept.
+    void reset()
+    {
+        readFiles = null;
+        writtenFiles = null;
+    }
+
     /// Refusal string when `path` may not be written, null when it may.
     string checkWriteAllowed(const(string) path, bool exists) const
     {

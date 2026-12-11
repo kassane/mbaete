@@ -1,0 +1,203 @@
+/++ SPDX-License-Identifier: Apache-2.0 ++/
+module mbaete.input;
+
+import std.algorithm : canFind, sort, startsWith;
+import std.array : join, replicate;
+import std.string : indexOf, splitLines, strip, toLower;
+
+/// What one line of input turned out to be.
+struct ParsedInput
+{
+    string raw; /// the line with its outer blank lines taken off
+    string cmd; /// the command name, folded to lower case
+    string cmdArg; /// its argument, the continuation lines joined back
+    bool isCommand; /// a `/...` line, or `!!`
+}
+
+/// One command the prompt runs itself.
+struct CommandInfo
+{
+    string desc; /// what it does, which is all /help shows of it
+    string arg; /// the usage fragment after the names, empty when it takes none
+}
+
+/// What a command leaves behind for the prompt to do with.
+struct CommandOutcome
+{
+    string text; /// printed when set
+    bool isError; /// printed as a failure rather than as an answer
+    bool stop; /// the session ends here
+}
+
+private enum CommandInfo exitInfo = CommandInfo("Exit the REPL");
+private enum CommandInfo clearInfo = CommandInfo(
+        "Reset conversation to initial state");
+
+/++
+Every command the prompt handles without the model. This registry is the
+only source for both dispatch and /help, so a command cannot be run
+without being listed, or listed without being run.
++/
+enum CommandInfo[string] inputCommands = [
+    "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>"),
+    "/clear": clearInfo,
+    "/exit": exitInfo,
+    "/help": CommandInfo("Show this help message"),
+    "/new": clearInfo,
+    "/quit": exitInfo,
+    "/remember": CommandInfo("Add a durable project fact to AGENTS.md", "<text>"),
+    "/status": CommandInfo("Show session stats (model, context, tools, mode)"),
+    "/tools": CommandInfo("List all available tools"),
+];
+
+/++
+Parse one line the way the reference does: the first line names the
+command and everything after it is its argument, so a command can be
+handed a whole block of text. A line that starts with `/` is a command
+whatever follows, and a name the registry does not have is refused by
+the caller rather than passed on as a task.
++/
+ParsedInput parseInputLine(const(char)[] line)
+{
+    string text = trimOuterBlank(line);
+    if (!text.length)
+        return ParsedInput.init;
+
+    const nl = text.indexOf('\n');
+    string first = (nl < 0 ? text : text[0 .. nl]).strip;
+    const string rest = nl < 0 ? "" : text[nl + 1 .. $];
+
+    // Quick shell: !! <command> runs and prints, no model involved.
+    if (first == "!!" || first.startsWith("!! "))
+        return ParsedInput(text, "!!", first[2 .. $].strip, true);
+
+    if (first.startsWith("/"))
+    {
+        size_t cut = first.length;
+        foreach (i, const c; first)
+            if (c == ' ' || c == '\t')
+            {
+                cut = i;
+                break;
+            }
+        string arg = first[cut .. $].strip;
+        if (rest.length)
+            arg = arg.length ? arg ~ "\n" ~ rest : rest;
+        return ParsedInput(text, toLower(first[0 .. cut]), arg, true);
+    }
+
+    return ParsedInput(text);
+}
+
+/++
+The /help listing, built from the registry so the two cannot drift:
+commands that share a description share a row, and the usage fragment
+stands between the names and the description.
++/
+string commandHelp()
+{
+    enum cmdCol = 24;
+    string[] lines = ["Available commands:"];
+    string[] names = inputCommands.keys;
+    names.sort;
+    string[] seen;
+    foreach (const name; names)
+    {
+        if (seen.canFind(name))
+            continue;
+        const info = inputCommands[name];
+        string[] group;
+        foreach (const other; names)
+            if (inputCommands[other] == info)
+                group ~= other;
+        seen ~= group;
+        string label = group.join(", ");
+        if (info.arg.length)
+            label ~= " " ~ info.arg;
+        lines ~= row("  ", label, info.desc, cmdCol);
+    }
+    return lines.join("\n");
+}
+
+/// What the prompt says about a name the registry does not have.
+string unknownCommandText(const(string) cmd)
+{
+    return "error: unknown command " ~ cmd ~ ". Run /help to list commands.";
+}
+
+/// The reference's column rule: short labels stand beside the text.
+private string row(const(string) indent, const(string) label,
+    const(string) desc, const size_t col)
+{
+    if (label.length < col)
+        return indent ~ label ~ " ".replicate(col - label.length) ~ desc;
+    return indent ~ label ~ "\n" ~ indent ~ " ".replicate(col) ~ desc;
+}
+
+/// Leading and trailing blank lines go; the ones inside stay.
+private string trimOuterBlank(const(char)[] text)
+{
+    string[] rows;
+    foreach (const row; text.splitLines)
+        rows ~= row.idup;
+    while (rows.length && !rows[0].strip.length)
+        rows = rows[1 .. $];
+    while (rows.length && !rows[$ - 1].strip.length)
+        rows = rows[0 .. $ - 1];
+    return rows.join("\n");
+}
+
+// ---------- tests ----------
+version (unittest)
+{
+    @("a line is a command, its argument, or plain text")
+    unittest
+    {
+        assert(!parseInputLine("").isCommand);
+        assert(!parseInputLine("   \n  ").isCommand);
+
+        auto got = parseInputLine("/help");
+        assert(got.isCommand && got.cmd == "/help" && !got.cmdArg.length);
+
+        got = parseInputLine("/REMEMBER  save this");
+        assert(got.cmd == "/remember");
+        assert(got.cmdArg == "save this");
+
+        // The first line names it, the rest is the argument whole.
+        got = parseInputLine("/remember\nfirst line\nsecond line");
+        assert(got.cmdArg == "first line\nsecond line");
+
+        got = parseInputLine("a question\nwith a break");
+        assert(!got.isCommand && got.raw == "a question\nwith a break");
+
+        got = parseInputLine("!! ls -l");
+        assert(got.cmd == "!!" && got.cmdArg == "ls -l");
+
+        got = parseInputLine("!!");
+        assert(got.cmd == "!!" && !got.cmdArg.length);
+
+        // A name that merely opens with the quick shell's bytes is a task.
+        assert(!parseInputLine("!!bang").isCommand);
+
+        // Whatever follows the slash is the command, so a bare one is one too.
+        assert(parseInputLine("/").cmd == "/");
+    }
+
+    @("the outer blank lines go and the middle ones stay")
+    unittest
+    {
+        assert(parseInputLine("\n\n  /help  \n\n").cmd == "/help");
+        assert(parseInputLine("one\n\ntwo").raw == "one\n\ntwo");
+    }
+
+    @("help lists the registry with the shared descriptions on one row")
+    unittest
+    {
+        const text = commandHelp();
+        assert(text.canFind("Available commands:"));
+        assert(text.canFind("/clear, /new"));
+        assert(text.canFind("/exit, /quit"));
+        assert(text.canFind("/remember <text>"));
+        assert(text.canFind("!! <command>"));
+    }
+}

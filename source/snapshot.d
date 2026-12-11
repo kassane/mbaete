@@ -103,6 +103,20 @@ class SnapshotState
         return dirtyTools.length > 0;
     }
 
+    /// Forget every checkpoint and restore: a conversation that was
+    /// cleared has nothing left to put back.
+    void reset()
+    {
+        clearExplicit();
+        lastRestoreToolCallId = null;
+        dirtyTools = null;
+        history = null;
+        saves = restores = cancels = blocked = forceRestores = 0;
+        tokensSaved = 0;
+        cachedInjection = null;
+        injectionDirty = true;
+    }
+
     private void clearExplicit()
     {
         explicitActive = false;

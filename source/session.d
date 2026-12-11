@@ -147,6 +147,15 @@ string loadContinue(const(string) baseDir, bool deleteFile = true)
     return cutValid(content, maxContinueChars);
 }
 
+/++
+Drop continue.md without reading it, so a conversation cleared at the
+prompt cannot be brought back by the next start.
++/
+void clearContinue(const(string) baseDir)
+{
+    forgetContinue(buildPath(baseDir, runtimeDirName, continueRelPath), true);
+}
+
 private void forgetContinue(const(string) path, bool deleteFile)
 {
     if (!deleteFile)

@@ -1,10 +1,10 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.app;
 
-import std.algorithm : canFind;
-import std.array : join, split;
+import std.algorithm : canFind, sort;
+import std.array : join, replicate, split;
 import std.format : format;
-import std.json : JSONValue, parseJSON;
+import std.json : JSONType, JSONValue, parseJSON;
 import std.process : environment;
 import std.stdio;
 
@@ -15,18 +15,20 @@ import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
 import std.file : getcwd;
 import std.path : buildPath;
-import std.string : indexOf, strip;
+import std.string : indexOf, splitLines, strip;
 import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
-import mbaete.command : resolveCommands;
+import mbaete.command : resolveCommands, runCommandCall, runShellToolName;
 import mbaete.snapshot : SnapshotState;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
+import mbaete.input : CommandOutcome, ParsedInput, commandHelp,
+    parseInputLine, unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
@@ -36,13 +38,13 @@ import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkil
 import mbaete.skills_cli : runSkillsCli, skillsCliCommand;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
-import mbaete.session : appendHistory, buildSystemPrompt, InstructionLoadError,
-    loadContinue, loadInstructions, rememberConvention, rememberCommand,
-    writeContinue;
+import mbaete.session : appendHistory, buildSystemPrompt, clearContinue,
+    InstructionLoadError, loadContinue, loadInstructions, rememberConvention,
+    rememberCommand, writeContinue;
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
-    snapshotOf,
+    shellGateError, snapshotOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
@@ -113,6 +115,174 @@ private void drainQueuedInput(ref string[] pending, ref bool atEof)
         break;
     }
     tcflush(STDIN_FILENO, TCIFLUSH); // the partial line, if any
+}
+
+/++
+Run one parsed command against the session. Every handler answers in
+text; only a stop answer ends the session, and a name the registry does
+not have is refused here rather than handed to the model.
++/
+private CommandOutcome runCommand(const ParsedInput parsed,
+    const Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
+    ToolContext ctx, const CliOptions opts, const size_t contextBudget)
+{
+    if (parsed.cmd == "!!")
+    {
+        if (!parsed.cmdArg.length)
+            return CommandOutcome("usage: !! <command>", true);
+        if (!ctx.shellAllowed)
+            return CommandOutcome(shellGateError, true);
+        JSONValue args;
+        args["command"] = parsed.cmdArg;
+        return CommandOutcome(runCommandCall(runShellToolName, args, ctx));
+    }
+
+    switch (parsed.cmd)
+    {
+    case "/exit", "/quit":
+        return CommandOutcome(null, false, true);
+
+    case "/help":
+        return CommandOutcome(commandHelp());
+
+    case "/clear", "/new":
+        return CommandOutcome(clearConversation(messages, ctx));
+
+    case "/status":
+        return CommandOutcome(statusText(provider, messages, schemas, opts,
+                contextBudget));
+
+    case "/tools":
+        return CommandOutcome(toolsText(schemas));
+
+    case rememberCommand:
+    {
+        const said = rememberConvention(ctx.baseDir, parsed.cmdArg);
+        return CommandOutcome(said.message, said.isError);
+    }
+
+    default:
+        return CommandOutcome(unknownCommandText(parsed.cmd), true);
+    }
+}
+
+/++
+/clear and /new: keep the system prompt and drop everything after it,
+forget the scratchpad, the checklist, the checkpoints and the file
+guard, and take the resume file away so the next start cannot bring the
+old conversation back.
++/
+private string clearConversation(ref ChatMessage[] messages, ToolContext ctx)
+{
+    size_t kept;
+    while (kept < messages.length && messages[kept].role == "system")
+        kept++;
+    const dropped = messages.length - kept;
+    messages = messages[0 .. kept];
+    if (ctx.thinking !is null)
+    {
+        ctx.thinking.history = null;
+        ctx.thinking.branchIds = null;
+        ctx.thinking.lastError = null;
+    }
+    if (ctx.todo !is null)
+        ctx.todo.items = null;
+    if (ctx.snapshot !is null)
+        ctx.snapshot.reset();
+    if (ctx.tracker !is null)
+        ctx.tracker.reset();
+    clearContinue(ctx.baseDir);
+    return format("context cleared (%s messages removed)", dropped);
+}
+
+/++
+What /status shows: the session as it stands. The token count is the
+same estimate the turn gauge uses, so the two never disagree.
++/
+private string statusText(const Provider provider, const ChatMessage[] messages,
+    const JSONValue schemas, const CliOptions opts, const size_t contextBudget)
+{
+    const limit = contextBudget / bytesPerToken;
+    const used = estimateBytes(messages) / bytesPerToken;
+    size_t turns;
+    size_t talked;
+    foreach (const m; messages)
+    {
+        if (m.role == "system")
+            continue;
+        talked++;
+        if (m.role == "assistant")
+            turns++;
+    }
+    return [
+        format("%s: %s", productName, versionString),
+        "model: " ~ provider.model,
+        "endpoint: " ~ provider.apiBase,
+        format("context: %s / %s tokens (%s%%)", used, limit,
+            limit ? used * 100 / limit : 0),
+        format("messages: %s  |  turns: %s", talked, turns),
+        format("tools: %s available", schemas.array.length),
+        format("mode: files=%s  commands=%s", filesModeName(opts.filesMode),
+            opts.commands.length ? opts.commands : commandsAll),
+    ].join("\n");
+}
+
+/++
+/tools: every tool the session advertises, name beside description and
+sorted, with a long description hung under its name.
++/
+private string toolsText(const JSONValue schemas)
+{
+    string[] entries;
+    size_t col;
+    foreach (const tool; schemas.array)
+    {
+        if (tool.type != JSONType.object || "function" !in tool)
+            continue;
+        const fn = tool["function"];
+        if (fn.type != JSONType.object || "name" !in fn
+            || fn["name"].type != JSONType.string)
+            continue;
+        const name = fn["name"].str;
+        string desc;
+        if ("description" in fn && fn["description"].type == JSONType.string)
+            desc = fn["description"].str;
+        if (name.length > col)
+            col = name.length;
+        entries ~= name ~ "\t" ~ desc;
+    }
+    entries.sort;
+    string[] lines;
+    foreach (const entry; entries)
+    {
+        const cut = entry.indexOf('\t');
+        const name = entry[0 .. cut];
+        const desc = entry[cut + 1 .. $];
+        const hang = " ".replicate(col + 4);
+        if (!desc.length)
+        {
+            lines ~= "  " ~ name;
+            continue;
+        }
+        const lead = "  " ~ name ~ " ".replicate(col - name.length + 2);
+        foreach (i, const part; desc.splitLines)
+            lines ~= (i ? hang : lead) ~ part;
+    }
+    return lines.join("\n");
+}
+
+/// The file mode as /status prints it.
+private string filesModeName(const FilesMode mode)
+{
+    final switch (mode)
+    {
+    case FilesMode.unrestricted:
+        return "unrestricted";
+    case FilesMode.sandbox:
+        return "sandbox";
+    case FilesMode.runtime:
+        return "runtime";
+    }
 }
 
 int main(string[] args)
@@ -457,18 +627,30 @@ int main(string[] args)
         auto question = line.strip;
         if (!question.length)
             continue;
-        // The first word decides: a command we have runs here and never
-        // reaches the model, anything else is a task, so a path or a
-        // sentence that opens with "/" still goes through.
-        const words = question.split;
-        if (words[0] == rememberCommand)
+        // A command runs here and never reaches the model; a name the
+        // registry does not have is said so instead of being passed on,
+        // so a path or a sentence that opens with "/" is refused too.
+        const parsed = parseInputLine(line);
+        if (parsed.isCommand)
         {
-            const said = rememberConvention(ctx.baseDir,
-                question[words[0].length .. $].strip);
-            if (said.isError)
-                stderr.writeln(errorBlock(said.message, colorFor(stderr)));
-            else
-                stdout.writeln(answerBlock(said.message, colorFor(stdout)));
+            const outcome = runCommand(parsed, provider, messages, schemas,
+                ctx, opts, contextBudget);
+            if (outcome.text.length)
+            {
+                const failed = outcome.isError;
+                auto sink = failed ? stderr : stdout;
+                sink.writeln(failed
+                    ? errorBlock(outcome.text, colorFor(sink))
+                    : answerBlock(outcome.text, colorFor(sink)));
+            }
+            if (outcome.stop)
+            {
+                // The session ends carrying its state into the next start,
+                // the way Ctrl-D does.
+                if (messages.length > 1)
+                    writeContinue(ctx.baseDir, messages);
+                return 0;
+            }
             continue;
         }
         if (!echoedOnStdout)

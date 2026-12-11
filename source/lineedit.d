@@ -421,7 +421,8 @@ private Press decodeEscape(const(char)[] seq)
 {
     if (seq.length < 2 || (seq[1] != '[' && seq[1] != 'O'))
         return Press(Key.none);
-    const body = seq[2 .. $];
+    const 
+    body = seq[2 .. $];
 
     // SS3: application cursor keys, ESC O <letter>.
     if (seq[1] == 'O')
@@ -633,7 +634,8 @@ struct LineReader
             io = new char[ioBytes];
 
         enterRaw();
-        scope (exit) leaveRaw();
+        scope (exit)
+            leaveRaw();
 
         refresh();
         while (true)
@@ -1080,200 +1082,202 @@ struct LineReader
 }
 
 // ---------- tests ----------
-
-@("the line moves over whole characters")
-unittest
+version (unittest)
 {
-    EditBuffer buf;
-    buf.reset("héllo"); // h é(2 bytes) l l o
-    assert(buf.cursor == 6); // the cursor starts at the end
-    buf.left();
-    assert(buf.cursor == 5); // the o
-    buf.left();
-    assert(buf.cursor == 4); // the second l
-    buf.left();
-    assert(buf.cursor == 3); // the first l
-    buf.left();
-    assert(buf.cursor == 1); // over the whole é, never into it
-    buf.right();
-    assert(buf.cursor == 3);
-    buf.home();
-    assert(buf.cursor == 0);
-    buf.right();
-    assert(buf.cursor == 1);
-    buf.del(); // the é sits under the cursor
-    assert(buf.text == "hllo");
-    buf.backspace(); // and the h before it
-    assert(buf.text == "llo");
-    buf.finish();
-    assert(buf.cursor == buf.text.length);
-}
+    @("the line moves over whole characters")
+    unittest
+    {
+        EditBuffer buf;
+        buf.reset("héllo"); // h é(2 bytes) l l o
+        assert(buf.cursor == 6); // the cursor starts at the end
+        buf.left();
+        assert(buf.cursor == 5); // the o
+        buf.left();
+        assert(buf.cursor == 4); // the second l
+        buf.left();
+        assert(buf.cursor == 3); // the first l
+        buf.left();
+        assert(buf.cursor == 1); // over the whole é, never into it
+        buf.right();
+        assert(buf.cursor == 3);
+        buf.home();
+        assert(buf.cursor == 0);
+        buf.right();
+        assert(buf.cursor == 1);
+        buf.del(); // the é sits under the cursor
+        assert(buf.text == "hllo");
+        buf.backspace(); // and the h before it
+        assert(buf.text == "llo");
+        buf.finish();
+        assert(buf.cursor == buf.text.length);
+    }
 
-@("editing keeps the text around the cursor")
-unittest
-{
-    EditBuffer buf;
-    buf.reset("one");
-    buf.home();
-    buf.insert("x");
-    assert(buf.text == "xone" && buf.cursor == 1);
-    buf.killToEnd(); // from the cursor forward
-    assert(buf.text == "x" && buf.cursor == 1);
+    @("editing keeps the text around the cursor")
+    unittest
+    {
+        EditBuffer buf;
+        buf.reset("one");
+        buf.home();
+        buf.insert("x");
+        assert(buf.text == "xone" && buf.cursor == 1);
+        buf.killToEnd(); // from the cursor forward
+        assert(buf.text == "x" && buf.cursor == 1);
 
-    buf.reset("start middle");
-    foreach (_; 0 .. 6)
-        buf.left(); // land on the m, one past the space
-    buf.killToStart(); // what is behind the cursor goes, not what is ahead
-    assert(buf.text == "middle" && buf.cursor == 0);
-}
+        buf.reset("start middle");
+        foreach (_; 0 .. 6)
+            buf.left(); // land on the m, one past the space
+        buf.killToStart(); // what is behind the cursor goes, not what is ahead
+        assert(buf.text == "middle" && buf.cursor == 0);
+    }
 
-@("kill word drops the blanks first, then the word")
-unittest
-{
-    EditBuffer buf;
-    buf.reset("foo bar");
-    buf.killWord();
-    assert(buf.text == "foo ");
-    buf.killWord();
-    assert(buf.text == "");
-    buf.killWord(); // nothing left, no crash
-    assert(buf.text == "");
-    buf.reset("  spaced");
-    buf.killWord();
-    assert(buf.text == "  ");
-}
+    @("kill word drops the blanks first, then the word")
+    unittest
+    {
+        EditBuffer buf;
+        buf.reset("foo bar");
+        buf.killWord();
+        assert(buf.text == "foo ");
+        buf.killWord();
+        assert(buf.text == "");
+        buf.killWord(); // nothing left, no crash
+        assert(buf.text == "");
+        buf.reset("  spaced");
+        buf.killWord();
+        assert(buf.text == "  ");
+    }
 
-@("recall walks back and the draft comes home")
-unittest
-{
-    History h;
-    EditBuffer buf;
-    buf.reset("typed now");
-    h.add("first");
-    h.add("second");
-    h.add("second"); // a repeat of the newest line is not kept
-    assert(h.entries.length == 2);
+    @("recall walks back and the draft comes home")
+    unittest
+    {
+        History h;
+        EditBuffer buf;
+        buf.reset("typed now");
+        h.add("first");
+        h.add("second");
+        h.add("second"); // a repeat of the newest line is not kept
+        assert(h.entries.length == 2);
 
-    assert(h.older(buf) && buf.text == "second"); // Up brings the newest
-    assert(h.older(buf) && buf.text == "first");
-    assert(!h.older(buf)); // the oldest is showing
-    assert(h.newer(buf) && buf.text == "second");
-    assert(h.newer(buf) && buf.text == "typed now"); // the draft is back
-    assert(!h.newer(buf));
-}
+        assert(h.older(buf) && buf.text == "second"); // Up brings the newest
+        assert(h.older(buf) && buf.text == "first");
+        assert(!h.older(buf)); // the oldest is showing
+        assert(h.newer(buf) && buf.text == "second");
+        assert(h.newer(buf) && buf.text == "typed now"); // the draft is back
+        assert(!h.newer(buf));
+    }
 
-@("recall skips empty lines and keeps the newest cap")
-unittest
-{
-    History h;
-    h.add("");
-    assert(h.entries.length == 0);
-    foreach (i; 0 .. maxInputHistoryLines + 10)
-        h.add(format("line %s", i));
-    assert(h.entries.length == maxInputHistoryLines);
-    assert(h.entries[0] == format("line %s", 10));
-}
+    @("recall skips empty lines and keeps the newest cap")
+    unittest
+    {
+        History h;
+        h.add("");
+        assert(h.entries.length == 0);
+        foreach (i; 0 .. maxInputHistoryLines + 10)
+            h.add(format("line %s", i));
+        assert(h.entries.length == maxInputHistoryLines);
+        assert(h.entries[0] == format("line %s", 10));
+    }
 
-@("a control byte either binds or inserts")
-unittest
-{
-    assert(decodeControl(0x0D).key == Key.enter);
-    assert(decodeControl(0x0A).key == Key.newline);
-    assert(decodeControl(0x7F).key == Key.backspace);
-    assert(decodeControl(0x08).key == Key.backspace);
-    assert(decodeControl(0x01).key == Key.home);
-    assert(decodeControl(0x05).key == Key.end);
-    assert(decodeControl(0x0B).key == Key.killToEnd);
-    assert(decodeControl(0x15).key == Key.killToStart);
-    assert(decodeControl(0x17).key == Key.killWord);
-    assert(decodeControl(0x04).key == Key.eof);
-    assert(decodeControl(0x03).key == Key.none); // Ctrl-C never gets here
-    assert(decodeControl('a').key == Key.text);
-    assert(decodeControl('a').text == "a");
-}
+    @("a control byte either binds or inserts")
+    unittest
+    {
+        assert(decodeControl(0x0D).key == Key.enter);
+        assert(decodeControl(0x0A).key == Key.newline);
+        assert(decodeControl(0x7F).key == Key.backspace);
+        assert(decodeControl(0x08).key == Key.backspace);
+        assert(decodeControl(0x01).key == Key.home);
+        assert(decodeControl(0x05).key == Key.end);
+        assert(decodeControl(0x0B).key == Key.killToEnd);
+        assert(decodeControl(0x15).key == Key.killToStart);
+        assert(decodeControl(0x17).key == Key.killWord);
+        assert(decodeControl(0x04).key == Key.eof);
+        assert(decodeControl(0x03).key == Key.none); // Ctrl-C never gets here
+        assert(decodeControl('a').key == Key.text);
+        assert(decodeControl('a').text == "a");
+    }
 
-@("escape sequences name the key, unknown ones insert nothing")
-unittest
-{
-    assert(decodeEscape("\x1b[A").key == Key.up);
-    assert(decodeEscape("\x1b[B").key == Key.down);
-    assert(decodeEscape("\x1b[C").key == Key.right);
-    assert(decodeEscape("\x1b[D").key == Key.left);
-    assert(decodeEscape("\x1b[H").key == Key.home);
-    assert(decodeEscape("\x1b[F").key == Key.end);
-    assert(decodeEscape("\x1bOA").key == Key.up);
-    assert(decodeEscape("\x1b[1~").key == Key.home);
-    assert(decodeEscape("\x1b[7~").key == Key.home);
-    assert(decodeEscape("\x1b[3~").key == Key.deleteChar);
-    assert(decodeEscape("\x1b[4~").key == Key.end);
-    assert(decodeEscape("\x1b[8~").key == Key.end);
-    assert(decodeEscape("\x1b[27;2;13~").key == Key.newline);
-    assert(decodeEscape("\x1b[13;2u").key == Key.newline);
-    assert(decodeEscape("\x1b[1;5C").key == Key.none); // a modified key
-    assert(decodeEscape("\x1b[Z").key == Key.none);
-    assert(decodeEscape("\x1b").key == Key.none);
-    assert(decodeEscape(null).key == Key.none);
-}
+    @("escape sequences name the key, unknown ones insert nothing")
+    unittest
+    {
+        assert(decodeEscape("\x1b[A").key == Key.up);
+        assert(decodeEscape("\x1b[B").key == Key.down);
+        assert(decodeEscape("\x1b[C").key == Key.right);
+        assert(decodeEscape("\x1b[D").key == Key.left);
+        assert(decodeEscape("\x1b[H").key == Key.home);
+        assert(decodeEscape("\x1b[F").key == Key.end);
+        assert(decodeEscape("\x1bOA").key == Key.up);
+        assert(decodeEscape("\x1b[1~").key == Key.home);
+        assert(decodeEscape("\x1b[7~").key == Key.home);
+        assert(decodeEscape("\x1b[3~").key == Key.deleteChar);
+        assert(decodeEscape("\x1b[4~").key == Key.end);
+        assert(decodeEscape("\x1b[8~").key == Key.end);
+        assert(decodeEscape("\x1b[27;2;13~").key == Key.newline);
+        assert(decodeEscape("\x1b[13;2u").key == Key.newline);
+        assert(decodeEscape("\x1b[1;5C").key == Key.none); // a modified key
+        assert(decodeEscape("\x1b[Z").key == Key.none);
+        assert(decodeEscape("\x1b").key == Key.none);
+        assert(decodeEscape(null).key == Key.none);
+    }
 
-@("a position counts code points, rows, and wraps")
-unittest
-{
-    // 10 columns: "0123456789" fills row 0 and wraps to row 1
-    auto p = locate(null, "0123456789", 10, 10);
-    assert(p.row == 1 && p.col == 0);
-    p = locate(null, "0123456789", 5, 10);
-    assert(p.row == 0 && p.col == 5);
-    // the prompt counts as columns before the text
-    p = locate(">> ", "abc", 3, 10); // inside the prompt
-    assert(p.row == 0 && p.col == 3);
-    p = locate(">> ", "abc", 5, 10); // the 'b'
-    assert(p.row == 0 && p.col == 5);
-    // a newline starts a fresh row
-    p = locate(null, "ab\ncd", 5, 10);
-    assert(p.row == 1 && p.col == 2);
-    // a continuation byte shares its code point's column
-    p = locate(null, "é", 2, 10);
-    assert(p.row == 0 && p.col == 1);
-}
+    @("a position counts code points, rows, and wraps")
+    unittest
+    {
+        // 10 columns: "0123456789" fills row 0 and wraps to row 1
+        auto p = locate(null, "0123456789", 10, 10);
+        assert(p.row == 1 && p.col == 0);
+        p = locate(null, "0123456789", 5, 10);
+        assert(p.row == 0 && p.col == 5);
+        // the prompt counts as columns before the text
+        p = locate(">> ", "abc", 3, 10); // inside the prompt
+        assert(p.row == 0 && p.col == 3);
+        p = locate(">> ", "abc", 5, 10); // the 'b'
+        assert(p.row == 0 && p.col == 5);
+        // a newline starts a fresh row
+        p = locate(null, "ab\ncd", 5, 10);
+        assert(p.row == 1 && p.col == 2);
+        // a continuation byte shares its code point's column
+        p = locate(null, "é", 2, 10);
+        assert(p.row == 0 && p.col == 1);
+    }
 
-@("a row filled to its last column is one row up")
-unittest
-{
-    assert(hardwareRow(Position(0, 0)) == 0);
-    assert(hardwareRow(Position(0, 5)) == 0);
-    assert(hardwareRow(Position(1, 0)) == 0); // held wrap
-    assert(hardwareRow(Position(2, 3)) == 2);
-}
+    @("a row filled to its last column is one row up")
+    unittest
+    {
+        assert(hardwareRow(Position(0, 0)) == 0);
+        assert(hardwareRow(Position(0, 5)) == 0);
+        assert(hardwareRow(Position(1, 0)) == 0); // held wrap
+        assert(hardwareRow(Position(2, 3)) == 2);
+    }
 
-@("history lines survive the file round trip")
-unittest
-{
-    const line = `back\slash and a
+    @("history lines survive the file round trip")
+    unittest
+    {
+        const line = `back\slash and a
 newline`;
-    const saved = escapeEntry(line);
-    assert(!saved.canFind('\n'));
-    assert(unescapeEntry(saved) == line);
-    assert(unescapeEntry(escapeEntry("plain")) == "plain");
-}
+        const saved = escapeEntry(line);
+        assert(!saved.canFind('\n'));
+        assert(unescapeEntry(saved) == line);
+        assert(unescapeEntry(escapeEntry("plain")) == "plain");
+    }
 
-@("^R finds the newest match and steps back through the older ones")
-unittest
-{
-    History h;
-    h.add("read the file");
-    h.add("read the config");
-    h.add("run the tests");
+    @("^R finds the newest match and steps back through the older ones")
+    unittest
+    {
+        History h;
+        h.add("read the file");
+        h.add("read the config");
+        h.add("run the tests");
 
-    assert(findNewest(h, "", h.entries.length) == h.entries.length);
-    assert(findNewest(h, "read", h.entries.length) == 1);
-    assert(findNewest(h, "read", 1) == 0);
-    assert(findNewest(h, "read", 0) == h.entries.length); // nothing older
-    assert(findNewest(h, "nothing", h.entries.length) == h.entries.length);
-}
+        assert(findNewest(h, "", h.entries.length) == h.entries.length);
+        assert(findNewest(h, "read", h.entries.length) == 1);
+        assert(findNewest(h, "read", 1) == 0);
+        assert(findNewest(h, "read", 0) == h.entries.length); // nothing older
+        assert(findNewest(h, "nothing", h.entries.length) == h.entries.length);
+    }
 
-@("the history file lives in the runtime directory")
-unittest
-{
-    assert(inputHistoryPath("/repo") == buildPath("/repo",
-        runtimeDirName, inputHistoryFileName));
+    @("the history file lives in the runtime directory")
+    unittest
+    {
+        assert(inputHistoryPath("/repo") == buildPath("/repo",
+                runtimeDirName, inputHistoryFileName));
+    }
 }
