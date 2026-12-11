@@ -23,6 +23,7 @@ import mbaete.cache : openCache;
 import mbaete.command : resolveCommands, runCommandCall, runShellToolName;
 import mbaete.completer : completions;
 import mbaete.snapshot : SnapshotState;
+import mbaete.spinner : Spinner;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
@@ -756,6 +757,11 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         injectSnapshotHistory(messages, snapshotOf(ctx));
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
                 contextBudget / bytesPerToken, view.color));
+        // The request spinner rides on stderr while the model thinks; a
+        // turn that throws still takes its line away.
+        auto spinner = new Spinner;
+        scope (exit) spinner.stop();
+        spinner.start(format("Thinking (turn %s/%s)", turn + 1, maxTurns));
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content) : stripLeakedHeads(
             reply.content);

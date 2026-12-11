@@ -431,9 +431,11 @@ lone Escape never gets here -- it arrives as text from `decodeControl`.
 private Press decodeEscape(const(char)[] seq)
 {
     if (seq.length < 2 || (seq[1] != '[' && seq[1] != 'O'))
+    {
         return Press(Key.none);
-    const 
-    body = seq[2 .. $];
+    }
+
+    const auto body = seq[2 .. $];
 
     // SS3: application cursor keys, ESC O <letter>.
     if (seq[1] == 'O')
@@ -623,7 +625,7 @@ struct LineReader
 
     /// What Tab offers: the candidates for the text typed so far. The
     /// driver sets it; null leaves Tab with nothing to do.
-    Completion[] delegate(const(char)[] before) completer;
+    Completion[]delegate(const(char)[] before) completer;
 
     /// Load the history file and remember where to write it back.
     this(const(string) historyFile)
@@ -1380,22 +1382,22 @@ newline`;
         assert(inputHistoryPath("/repo") == buildPath("/repo",
                 runtimeDirName, inputHistoryFileName));
     }
-}
 
-@("a candidate takes the place of what was typed")
-unittest
-{
-    EditBuffer buf;
-    buf.reset("/he");
-    buf.replace(0, buf.cursor, "/help");
-    assert(buf.text == "/help" && buf.cursor == 5);
+    @("a candidate takes the place of what was typed")
+    unittest
+    {
+        EditBuffer buf;
+        buf.reset("/he");
+        buf.replace(0, buf.cursor, "/help");
+        assert(buf.text == "/help" && buf.cursor == 5);
 
-    buf.reset("load $al");
-    buf.replace(6, buf.cursor, "alpha");
-    assert(buf.text == "load $alpha" && buf.cursor == 11);
+        buf.reset("load $al");
+        buf.replace(6, buf.cursor, "alpha");
+        assert(buf.text == "load $alpha" && buf.cursor == 11);
 
-    // The cursor sat in the middle: the rest of the line survives.
-    buf.reset("load $al now");
-    buf.replace(6, 8, "alpha");
-    assert(buf.text == "load $alpha now" && buf.cursor == 11);
+        // The cursor sat in the middle: the rest of the line survives.
+        buf.reset("load $al now");
+        buf.replace(6, 8, "alpha");
+        assert(buf.text == "load $alpha now" && buf.cursor == 11);
+    }
 }

@@ -4,6 +4,12 @@
 
 Added:
 
+- A request spinner (`source/spinner.d`) animates on stderr while the model
+  thinks: the verb walks Thinking, Reasoning, Composing, Elaborating,
+  Refining and Polishing as the wait runs, the glyph and colour change with
+  it, and the elapsed clock sits beside it. It draws only when stderr is a
+  terminal, and a turn that throws still takes its line away.
+
 - Tab completes at the prompt (`source/completer.d`): a line opening with `/`
   completes its command, a `$skill` mention at the end completes against the
   discovered catalog, one match takes its place and several put their shared
