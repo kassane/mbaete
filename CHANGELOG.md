@@ -4,6 +4,18 @@
 
 Added:
 
+- The interactive prompt reads through a raw-mode line editor
+  (`source/lineedit.d`): the cursor moves over whole characters, ^A/^E/^K/^U/^W
+  edit around it, Up and Down walk back through `input_history` (500 lines in
+  the runtime directory), ^J and Shift+Enter's two encodings start a new line,
+  and ^R searches that history the way reverse-i-search does -- a
+  `(reverse-i-search)` marker carries the query, the newest match takes the
+  line, pressing ^R again steps back through the older ones, and ^G or Escape
+  puts the draft back. A keypress that arrives alongside an Escape sequence
+  waits for the read that asks for it instead of being swallowed with the
+  sequence. Ctrl-C abandons half-typed text; on an empty prompt with a
+  conversation behind it the first press asks and the second one leaves.
+
 - `mbaete skills add|delete|list` (`source/skills_cli.d`) manages agent skills.
   `add <URL>` shallow-clones a repository and installs what it finds, or stages the
   whole collection in the library with `--global`; `add <name>` installs from the

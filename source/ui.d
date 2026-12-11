@@ -261,6 +261,15 @@ string interruptedLine(const bool color)
     return paint(ansiDim, interruptedText, color);
 }
 
+/// What an idle Ctrl-C says when it wants to be pressed once more.
+enum quitHintText = "press Ctrl-C again or Ctrl-D to quit";
+
+/// A nudge, quieter than an error and just as control-free.
+string hintLine(const(string) text, const bool color)
+{
+    return paint(ansiDim, stripControls(text), color);
+}
+
 /// A failure, said once and said loudly; terminal controls never pass.
 string errorBlock(const(string) text, const bool color)
 {

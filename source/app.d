@@ -27,6 +27,7 @@ import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
+import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.provider;
@@ -44,7 +45,8 @@ import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     snapshotOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
-    escapeKey, header, interruptedLine, isTerminal, prompt, promptEcho, turnRule;
+    escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
+    promptEcho, quitHintText, turnRule;
 
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
@@ -351,6 +353,12 @@ int main(string[] args)
     const echoedOnStdout = interactive && isTerminal(stdout);
     string[] pendingInput; // complete lines typed while the model worked
     bool queuedEof;        // Ctrl-D arrived among them
+    bool ctrlCArmed;       // the first Ctrl-C on an empty prompt was spent
+    // The editor keeps its own recall stack, fed from the lines this
+    // project has already typed.
+    LineReader reader;
+    if (interactive)
+        reader = LineReader(inputHistoryPath(ctx.baseDir));
     if (interactive)
     {
         sigaction_t act;
@@ -362,10 +370,14 @@ int main(string[] args)
         if (interactive)
         {
             drainQueuedInput(pendingInput, queuedEof);
-            chrome.write(prompt(colorFor(chrome)));
-            chrome.flush();
+            if (pendingInput.length || queuedEof)
+            {
+                chrome.write(prompt(colorFor(chrome)));
+                chrome.flush();
+            }
         }
         string line;
+        ReadEnd ended = ReadEnd.submitted;
         try
         {
             if (pendingInput.length)
@@ -375,6 +387,12 @@ int main(string[] args)
             }
             else if (queuedEof)
                 line = null; // Ctrl-D while busy: the session ends
+            else if (interactive)
+            {
+                const got = reader.read(prompt(colorFor(chrome)), chrome);
+                ended = got.end;
+                line = got.text;
+            }
             else
                 line = readln();
         }
@@ -396,6 +414,30 @@ int main(string[] args)
             interruptRequested = false;
             chrome.writeln(interruptedLine(colorFor(chrome)));
             continue;
+        }
+        if (ended == ReadEnd.interrupted)
+        {
+            // Ctrl-C at the prompt. Half-typed text is abandoned and the
+            // prompt asks again. On an empty prompt with a conversation
+            // behind it the first press only asks for confirmation.
+            interruptRequested = false;
+            if (line.length)
+            {
+                ctrlCArmed = false;
+                chrome.writeln(interruptedLine(colorFor(chrome)));
+                continue;
+            }
+            if (!ctrlCArmed && messages.length > 1)
+            {
+                ctrlCArmed = true;
+                chrome.writeln(hintLine(quitHintText, colorFor(chrome)));
+                continue;
+            }
+            if (interactive)
+                chrome.writeln();
+            if (messages.length > 1)
+                writeContinue(ctx.baseDir, messages);
+            return 0;
         }
         if (line !is null && interactive && line.strip() == escapeKey)
         {
@@ -433,6 +475,7 @@ int main(string[] args)
             stdout.writeln(promptEcho(question, colorFor(stdout)));
 
         interruptRequested = false; // an interrupt spent last turn is not owed
+        ctrlCArmed = false; // a submitted line disarms Ctrl-C
         messages ~= userChatMessage(question);
         try
         {
