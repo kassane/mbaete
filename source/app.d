@@ -1,7 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.app;
 
-import std.algorithm : canFind, sort;
+import std.algorithm : canFind, sort, startsWith;
 import std.array : join, replicate, split;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
@@ -15,7 +15,7 @@ import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
 import std.file : getcwd;
 import std.path : buildPath;
-import std.string : indexOf, splitLines, strip;
+import std.string : indexOf, splitLines, strip, toLower;
 import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
@@ -120,13 +120,29 @@ private void drainQueuedInput(ref string[] pending, ref bool atEof)
 }
 
 /++
+What `/model -` and `/reasoning -` put back: the value each held before
+its last change, and the endpoint the model was picked against, so a
+revert never lands a model on a provider that does not serve it. Empty
+means there is nothing to revert to yet.
++/
+struct RevertState
+{
+    string lastReasoning; /// the effort the last change replaced
+    string lastModel; /// the model id the last change replaced
+    string lastModelBase; /// the endpoint that id belongs to
+}
+
+/++
 Run one parsed command against the session. Every handler answers in
 text; only a stop answer ends the session, and a name the registry does
-not have is refused here rather than handed to the model.
+not have is refused here rather than handed to the model. `provider`
+takes the session's model and effort, `revert` remembers what the last
+change replaced.
 +/
 private CommandOutcome runCommand(const ParsedInput parsed,
-    const Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
-    ToolContext ctx, const CliOptions opts, const size_t contextBudget)
+    ref Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
+    ToolContext ctx, const CliOptions opts, const size_t contextBudget,
+    ref RevertState revert)
 {
     if (parsed.cmd == "!!")
     {
@@ -147,6 +163,12 @@ private CommandOutcome runCommand(const ParsedInput parsed,
     case "/help":
         return CommandOutcome(commandHelp());
 
+    case "/model":
+        return modelCommand(parsed.cmdArg, provider, revert);
+
+    case "/reasoning":
+        return reasoningCommand(parsed.cmdArg, provider, revert);
+
     case "/clear", "/new":
         return CommandOutcome(clearConversation(messages, ctx));
 
@@ -166,6 +188,132 @@ private CommandOutcome runCommand(const ParsedInput parsed,
     default:
         return CommandOutcome(unknownCommandText(parsed.cmd), true);
     }
+}
+
+/++
+/reasoning: show the effort and the levels, take one, or put the
+previous one back. An unset effort reads as the default level, which
+the wire never carries -- `Provider.chat` drops it the way the
+reference does before it builds the request.
++/
+private CommandOutcome reasoningCommand(const string arg, ref Provider provider,
+    ref RevertState revert)
+{
+    const current = provider.reasoningEffort.length
+        ? provider.reasoningEffort : defaultEffort;
+    const said = arg.strip.toLower;
+
+    if (!said.length)
+        return CommandOutcome(format("reasoning effort: %s\nlevels: %s",
+                current, reasoningLevels.join(", ")));
+
+    string chosen;
+    if (said == "-")
+    {
+        if (!revert.lastReasoning.length)
+            return CommandOutcome("no previous reasoning effort to revert to", true);
+        chosen = revert.lastReasoning;
+    }
+    else if (reasoningLevels.canFind(said))
+        chosen = said;
+    else
+        return CommandOutcome(format("unknown reasoning effort '%s' (one of: %s)",
+                said, reasoningLevels.join(", ")), true);
+
+    if (chosen == current)
+        return CommandOutcome(format("reasoning effort already %s", current));
+
+    // What it was is what a later `-` asks for.
+    revert.lastReasoning = current;
+    provider.reasoningEffort = chosen;
+    return CommandOutcome(format("reasoning effort: %s (was %s)", chosen, current));
+}
+
+/++
+/model: list what the server reports, switch to one of them, or put the
+previous one back. The catalog is fetched once and then read from its
+cache, so a typed id is matched against what the server actually calls
+its models -- and when no listing can be had, the id is taken as typed
+and the first turn validates it.
++/
+private CommandOutcome modelCommand(const string arg, ref Provider provider,
+    ref RevertState revert)
+{
+    const said = arg.strip;
+
+    // The reference's flags, none of which this port has.
+    if (said.startsWith("--"))
+        return CommandOutcome(format("unknown option '%s'", said.split(" ")[0]), true);
+
+    if (said == "-")
+    {
+        if (!revert.lastModel.length || revert.lastModelBase != provider.apiBase)
+            return CommandOutcome("no previous model to revert to", true);
+        return switchModel(revert.lastModel, provider, revert);
+    }
+
+    if (!said.length)
+    {
+        string[] ids;
+        try
+            ids = listModelIds(provider);
+        catch (Exception e)
+            return CommandOutcome("cannot list models: " ~ e.msg, true);
+        return CommandOutcome(formatModelListing(provider.apiBase, ids,
+                provider.model));
+    }
+
+    string[] ids;
+    bool haveCatalog;
+    try
+    {
+        ids = listModelIds(provider);
+        haveCatalog = true;
+    }
+    catch (Exception)
+        haveCatalog = false; // no listing: the call itself will validate
+    if (haveCatalog)
+    {
+        foreach (const id; ids)
+            if (id.toLower == said.toLower)
+                return switchModel(id, provider, revert);
+        return CommandOutcome(modelNotFoundText(said, ids), true);
+    }
+    return switchModel(said, provider, revert);
+}
+
+/// Commit a model to the session. The id it replaces is what a later
+/// `-` puts back, recorded against the endpoint it was picked on.
+private CommandOutcome switchModel(const string newModel, ref Provider provider,
+    ref RevertState revert)
+{
+    if (newModel == provider.model)
+        return CommandOutcome(format("already using %s", newModel));
+    revert.lastModel = provider.model;
+    revert.lastModelBase = provider.apiBase;
+    provider.model = newModel;
+    return CommandOutcome(format("model: %s", newModel));
+}
+
+/++
+The answer to an id the server does not have: what was asked for, then
+what it does report, capped the way the reference caps that list. The
+reference's "did you mean" suggestions are left out -- they come from a
+fuzzy matcher this port does not carry.
++/
+private string modelNotFoundText(const string asked, const(string)[] ids)
+{
+    string[] lines = [format("model '%s' was not found on the server.", asked), ""];
+    if (ids.length > modelMatchLimit)
+        lines ~= format("The server reports %s models; closest matches:", ids.length);
+    else
+        lines ~= "Available models:";
+    size_t shown = ids.length;
+    if (shown > modelMatchLimit)
+        shown = modelMatchLimit;
+    foreach (const id; ids[0 .. shown])
+        lines ~= "  • " ~ id;
+    return lines.join("\n");
 }
 
 /++
@@ -336,6 +484,7 @@ int main(string[] args)
             : cfg.baseUrl,
         opts.apiKey.length ? opts.apiKey : cfg.apiKey);
     provider.temperature = pickTemperature(opts.temperature, cfg.temperature);
+    provider.reasoningEffort = cfg.reasoningEffort;
     // Opt-in, in precedence order: --no-encrypt-secrets beats everything,
     // then the flag, then whatever loadConfig resolved (environment over
     // config file). A key from any source implies the feature, because a
@@ -523,6 +672,9 @@ int main(string[] args)
     // the only exit; an empty line just asks again.
     const interactive = stdinIsTty();
     const echoedOnStdout = interactive && isTerminal(stdout);
+    // What /model - and /reasoning - can put back: this session's own
+    // changes, and nothing an earlier run left behind.
+    RevertState revert;
     string[] pendingInput; // complete lines typed while the model worked
     bool queuedEof;        // Ctrl-D arrived among them
     bool ctrlCArmed;       // the first Ctrl-C on an empty prompt was spent
@@ -532,7 +684,8 @@ int main(string[] args)
     if (interactive)
     {
         reader = LineReader(inputHistoryPath(ctx.baseDir));
-        reader.completer = (const(char)[] before) => completions(before, skills);
+        reader.completer = (const(char)[] before) => completions(before, skills,
+            () => cachedModelIds());
     }
     if (interactive)
     {
@@ -639,7 +792,7 @@ int main(string[] args)
         if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
-                ctx, opts, contextBudget);
+                ctx, opts, contextBudget, revert);
             if (outcome.text.length)
             {
                 const failed = outcome.isError;

@@ -4,6 +4,18 @@
 
 Added:
 
+- The prompt switches model and reasoning effort (`source/app.d`,
+  `source/provider.d`): `/model` lists what the server reports with the
+  current id marked, switches to one of them matched case-insensitively
+  against the catalog, and `/model -` puts the previous one back; an id the
+  server does not have is refused with the models it does have. `/reasoning`
+  shows the effort and its levels, takes one, and reverts the same way, and
+  `reasoning_effort` in the config starts a session at a level. The effort
+  rides each request only while it is not the default. The catalog is fetched
+  once and read from its cache afterwards, which is what Tab completes
+  against: `/model <arg>` offers the ids, `/reasoning <arg>` the levels and
+  the revert mark.
+
 - A request spinner (`source/spinner.d`) animates on stderr while the model
   thinks: the verb walks Thinking, Reasoning, Composing, Elaborating,
   Refining and Polishing as the wait runs, the glyph and colour change with

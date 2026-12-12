@@ -1,7 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.config;
 
-import std.algorithm : sort;
+import std.algorithm : canFind, sort;
 import std.array : join;
 import std.file : exists, readText;
 import std.path : buildNormalizedPath, buildPath;
@@ -11,6 +11,7 @@ import std.format : format;
 import std.json : JSONException, JSONType, JSONValue, parseJSON;
 import toml;
 import mbaete.context : defaultContextWindow;
+import mbaete.provider : reasoningLevels;
 import mbaete.secrets : SecretPattern, encryptKeyEnv;
 import mbaete.mcp : McpServerConfig, McpTransport, parseMcpServers,
     parseMcpServersJson;
@@ -72,6 +73,9 @@ struct Config
     bool noInstructions;
     /// Sampling temperature; NaN leaves the provider default in place.
     double temperature = double.nan;
+    /// Reasoning effort the session starts with; empty leaves the
+    /// provider's default in place.
+    string reasoningEffort;
     /// Configured MCP servers, name-sorted; project entries win by name.
     McpServerConfig[] mcpServers;
     /// Skip MCP entirely; --no-mcp sets the same switch.
@@ -183,6 +187,9 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
             case "temperature":
                 cfg.temperature = numValue(key, value);
                 break;
+            case "reasoning_effort":
+                cfg.reasoningEffort = effortValue(key, value);
+                break;
             case "context_window":
                 cfg.contextWindow = uintValue(key, value);
                 break;
@@ -290,6 +297,18 @@ private bool boolValue(scope const(string) key, ref const TOMLValue value)
     enforce(value.type == TOML_TYPE.TRUE || value.type == TOML_TYPE.FALSE,
         format("%s: expected a boolean", key));
     return value.boolean;
+}
+
+/++
+The `reasoning_effort` value: one of the levels /reasoning accepts, so a
+typo fails at load time rather than at the first turn.
++/
+private string effortValue(scope const(string) key, ref const TOMLValue value)
+{
+    const effort = textValue(key, value);
+    enforce(reasoningLevels.canFind(effort), format("%s: expected one of %s, got '%s'",
+            key, reasoningLevels.join(", "), effort));
+    return effort;
 }
 
 /++
@@ -460,6 +479,33 @@ version (unittest)
         const bare = loadConfig(tmp);
         assert(!bare.sanitizeThinking);
         assert(isNaN(bare.temperature));
+    }
+
+    @("reasoning_effort reads from config and only from the levels")
+    unittest
+    {
+        import std.exception : collectException;
+
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName), "reasoning_effort = \"high\"\n");
+        assert(loadConfig(buildPath(tmp, "proj")).reasoningEffort == "high");
+
+        // Absent leaves the provider's own default in place.
+        assert(!loadConfig(tmp).reasoningEffort.length);
+
+        // A level nobody knows fails at load, naming the ones we take.
+        write(buildPath(tmp, "proj", projectConfigFileName), "reasoning_effort = \"ultra\"\n");
+        const failure = collectException!Exception(loadConfig(buildPath(tmp, "proj")));
+        assert(failure !is null && failure.msg.canFind("ultra"));
+        assert(failure.msg.canFind("xhigh"), failure.msg);
     }
 
     @("context_window reads from config, defaults otherwise")

@@ -5,16 +5,17 @@ module mbaete.completer;
 What the prompt offers when Tab is pressed.
 
 Candidates come from what already exists: the command registry the
-prompt dispatches from, and the skill catalog the session discovered.
-Anything a completion would promise but the port does not do -- the
-custom `!` commands, the path arguments, the `@file` mentions -- is left
-alone rather than suggested.
+prompt dispatches from, the skill catalog the session discovered, and
+the model catalog a listing already fetched. Anything a completion would
+promise but the port does not do -- the custom `!` commands, the path
+arguments, the `@file` mentions -- is left alone rather than suggested.
 +/
 
 import std.algorithm : sort, startsWith;
-import std.string : indexOf, toLower;
+import std.string : toLower;
 
 import mbaete.input : inputCommands;
+import mbaete.provider : reasoningLevels;
 import mbaete.skills : SkillInfo, findSkillPrefix;
 
 /// What one candidate would put in the line.
@@ -27,25 +28,38 @@ struct Completion
 
 /++
 Candidates for the text typed up to the cursor, in the order the
-reference tries them: a line opening with `/` completes its command and
-stops, since no command here takes an argument worth completing, then
-a `$skill` mention at the end. Each list comes back sorted, so the
-order does not depend on how a table is walked.
+reference tries them: a line opening with `/` completes its command, and
+once a space has settled the name the argument's own type completes
+next -- model ids through `modelCandidates`, which must stay cheap and
+network-free, and the reasoning levels -- then a `$skill` mention at the
+end. The command and skill lists come back sorted, so their order does
+not depend on how a table is walked; the argument lists keep the order
+their source gives them, since that order carries meaning.
 +/
-Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog)
+Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog,
+    string[] delegate() modelCandidates = null)
 {
     if (before.length && before[0] == '/')
     {
-        if (before.indexOf(' ') >= 0 || before.indexOf('\t') >= 0)
-            return null;
         const string text = before.idup;
-        const prefix = text.toLower;
-        Completion[] options;
-        foreach (const name; inputCommands.keys)
-            if (name.startsWith(prefix))
-                options ~= Completion(before.length, name,
-                    inputCommands[name].desc);
-        return sorted(options);
+        size_t cut = text.length;
+        foreach (i, const c; text)
+            if (c == ' ' || c == '\t')
+            {
+                cut = i;
+                break;
+            }
+        if (cut == text.length) // no space yet: the name is still open
+        {
+            const prefix = text.toLower;
+            Completion[] options;
+            foreach (const name; inputCommands.keys)
+                if (name.startsWith(prefix))
+                    options ~= Completion(before.length, name,
+                        inputCommands[name].desc);
+            return sorted(options);
+        }
+        return argumentCompletions(text, cut, modelCandidates);
     }
 
     const string text = before.idup;
@@ -58,6 +72,56 @@ Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog)
             options ~= Completion(prefix.length, name,
                 catalog[name].description);
     return sorted(options);
+}
+
+/++
+What the argument of an already-named command offers. Its type decides:
+`model` against the ids the catalog cache holds, `reasoning` against the
+levels plus the revert mark, and a command with no type -- or a name the
+registry does not have -- offers nothing.
++/
+private Completion[] argumentCompletions(const string text, const size_t cut,
+    string[] delegate() modelCandidates)
+{
+    const string cmd = text[0 .. cut].toLower;
+    const info = cmd in inputCommands;
+    if (info is null || !info.argType.length)
+        return null;
+
+    // The argument begins past the whole run of spaces, so what gets
+    // replaced is what was typed after them.
+    size_t start = cut;
+    while (start < text.length && (text[start] == ' ' || text[start] == '\t'))
+        start++;
+    const string typed = text[start .. $];
+    const prefix = typed.toLower;
+
+    if (info.argType == "model")
+    {
+        if (modelCandidates is null)
+            return null;
+        string[] pool;
+        try
+            pool = modelCandidates(); // a completer must never raise
+        catch (Exception)
+            return null;
+        Completion[] options;
+        foreach (const id; pool)
+            if (id.toLower.startsWith(prefix))
+                options ~= Completion(typed.length, id, "");
+        return options;
+    }
+    if (info.argType == "reasoning")
+    {
+        Completion[] options;
+        foreach (const level; reasoningLevels)
+            if (level.startsWith(prefix))
+                options ~= Completion(typed.length, level, "");
+        if ("-".startsWith(prefix))
+            options ~= Completion(typed.length, "-", "");
+        return options;
+    }
+    return null;
 }
 
 /// The longest run every candidate starts with, which is the most a
@@ -79,7 +143,13 @@ private Completion[] sorted(ref Completion[] options)
 // ---------- tests ----------
 version (unittest)
 {
-    @("a / line completes its command, and an argument stops it")
+    /// A model source that raises, the way a broken catalog might.
+    private string[] explodingModels()
+    {
+        throw new Exception("no catalog");
+    }
+
+    @("a / line completes its command, and a space ends that")
     unittest
     {
         SkillInfo[string] catalog;
@@ -98,11 +168,67 @@ version (unittest)
         assert(got.length == slashed);
         assert(got[0].text == "/clear"); // sorted, and the group comes first
 
+        // The name is settled by a space, so no command is offered; a
+        // command with nothing to complete for its argument stays empty.
         assert(completions("/help me", catalog).length == 0);
         assert(completions("/HELP", catalog).length == 1); // folded to lower case
         assert(completions("look at /he", catalog).length == 0); // not the start
         assert(completions("plain text", catalog).length == 0);
         assert(completions("", catalog).length == 0);
+    }
+
+    @("a settled argument completes against its own type")
+    unittest
+    {
+        SkillInfo[string] catalog;
+        // Deliberately not alphabetical: the source's order is kept.
+        string[] delegate() ids = () => ["zeta", "alpha", "beta"];
+
+        auto got = completions("/model ", catalog, ids);
+        assert(got.length == 3 && got[0].text == "zeta" && got[2].text == "beta");
+        assert(got[0].back == 0, "nothing typed: the candidate goes at the cursor");
+
+        got = completions("/model b", catalog, ids);
+        assert(got.length == 1 && got[0].text == "beta");
+        assert(got[0].back == 1 && !got[0].display.length);
+
+        // The prefix is folded on both sides, and the id keeps its case.
+        got = completions("/model  Z", catalog, ids);
+        assert(got.length == 1 && got[0].text == "zeta");
+        assert(got[0].back == 1, "only what was typed after the spaces");
+
+        // No delegate means no ids to offer, and a source that raises
+        // must not take the keypress with it.
+        assert(completions("/model a", catalog).length == 0);
+        assert(completions("/model a", catalog, () => explodingModels()).length == 0);
+
+        // A name the registry does not have, and a command whose
+        // argument has no type, both offer nothing.
+        assert(completions("/nosuch x", catalog, ids).length == 0);
+        assert(completions("/help me", catalog, ids).length == 0);
+        assert(completions("/model", catalog, ids)[0].text == "/model");
+    }
+
+    @("the reasoning levels complete in their own order, revert last")
+    unittest
+    {
+        SkillInfo[string] catalog;
+
+        auto got = completions("/reasoning ", catalog);
+        assert(got.length == reasoningLevels.length + 1);
+        foreach (i, const level; reasoningLevels)
+            assert(got[i].text == level, "the levels keep their order");
+        assert(got[$ - 1].text == "-");
+        assert(got[0].back == 0);
+
+        got = completions("/reasoning h", catalog);
+        assert(got.length == 1 && got[0].text == "high" && got[0].back == 1);
+
+        got = completions("/reasoning N", catalog); // folded on both sides
+        assert(got.length == 1 && got[0].text == "none");
+
+        got = completions("/reasoning -", catalog);
+        assert(got.length == 1 && got[0].text == "-");
     }
 
     @("a $mention completes against the catalog")

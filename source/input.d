@@ -19,6 +19,7 @@ struct CommandInfo
 {
     string desc; /// what it does, which is all /help shows of it
     string arg; /// the usage fragment after the names, empty when it takes none
+    string argType; /// what its argument completes against ("" = nothing)
 }
 
 /// What a command leaves behind for the prompt to do with.
@@ -43,8 +44,12 @@ enum CommandInfo[string] inputCommands = [
     "/clear": clearInfo,
     "/exit": exitInfo,
     "/help": CommandInfo("Show this help message"),
+    "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
+        "[name|-]", "model"),
     "/new": clearInfo,
     "/quit": exitInfo,
+    "/reasoning": CommandInfo("Set the reasoning effort for the session (no arg = show, - = revert)",
+        "[level|-]", "reasoning"),
     "/remember": CommandInfo("Add a durable project fact to AGENTS.md", "<text>"),
     "/status": CommandInfo("Show session stats (model, context, tools, mode)"),
     "/tools": CommandInfo("List all available tools"),
@@ -181,6 +186,22 @@ version (unittest)
 
         // Whatever follows the slash is the command, so a bare one is one too.
         assert(parseInputLine("/").cmd == "/");
+    }
+
+    @("model and reasoning carry the argument type Tab completes on")
+    unittest
+    {
+        assert(inputCommands["/model"].argType == "model");
+        assert(inputCommands["/model"].arg == "[name|-]");
+        assert(inputCommands["/reasoning"].argType == "reasoning");
+        assert(inputCommands["/reasoning"].arg == "[level|-]");
+        // Commands with nothing to complete stay silent about it.
+        assert(!inputCommands["/help"].argType.length);
+        assert(!inputCommands["!!"].argType.length);
+        // They are listed like every other command.
+        const text = commandHelp();
+        assert(text.canFind("/model [name|-]"));
+        assert(text.canFind("/reasoning [level|-]"));
     }
 
     @("the outer blank lines go and the middle ones stay")

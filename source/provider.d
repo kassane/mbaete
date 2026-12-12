@@ -3,11 +3,12 @@ module mbaete.provider;
 
 import std.math : isNaN;
 import std.net.curl : CurlException, HTTPStatusException, HTTP;
-import core.time : dur, minutes, Duration, MonoTime;
+import core.time : dur, minutes, seconds, Duration, MonoTime;
 import core.thread : Thread;
 import std.json : JSONType, JSONValue, parseJSON, toJSON;
 import std.process : environment;
 import std.random : uniform01;
+import std.array : join;
 import std.format : format;
 import std.string : indexOf, lastIndexOf, splitLines;
 import std.exception : collectException;
@@ -60,6 +61,24 @@ enum maxTransientRetries = 2;
 enum initialRetryDelay = dur!"msecs"(500);
 enum maxRetryDelay = dur!"msecs"(8000);
 
+/// What a reasoning effort may be, in the order /reasoning lists them.
+/// `immutable` rather than an enum: the list is built once, not on use.
+immutable string[] reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "default"];
+/// The effort that means "no effort": shown like any other, never sent.
+enum defaultEffort = "default";
+/// The model list hangs off the same base as the chat completions path.
+enum modelsPath = "/models";
+/// Rows the /model listing prints before the overflow line.
+enum size_t modelListLimit = 30;
+/// Models the not-found answer lists before it stops; the reference's
+/// own cap for that list.
+enum size_t modelMatchLimit = 20;
+/// How long a fetched model catalog counts as current; the cache itself
+/// is read at any age, this only gates the next fetch.
+enum modelCatalogTTL = dur!"seconds"(300);
+/// A hung catalog must not stall the command that asked for it.
+enum modelFetchTimeout = dur!"seconds"(6);
+
 /// One tool call the model asked for; arguments is the raw JSON text.
 struct ToolCall
 {
@@ -89,6 +108,9 @@ struct Provider
     string model;
     uint maxTokens = defaultMaxTokens;
     double temperature = defaultTemperature;
+    /// Reasoning effort for the session; empty sends none and the
+    /// provider's own default applies.
+    string reasoningEffort;
     /// Response cache; null means every turn goes to the network.
     LLMCache cache;
     /// Masks credential tokens on the way out and undoes them on the way
@@ -114,8 +136,13 @@ struct Provider
         // A shielded turn masks the tokens on a copy: the caller's history
         // keeps the real values, the provider sees the fakes.
         auto payload = shield is null ? messages.dup : shield.encryptMessages(messages);
-        auto requestJson = serializeJson(
-            chatCompletionRequest(model, payload, maxTokens, temperature));
+        auto wire = chatCompletionRequest(model, payload, maxTokens, temperature);
+        // An unset effort, and the level that means the same thing, stay
+        // off the wire: the field defaults to "" and the serializer skips
+        // empty defaults.
+        if (reasoningEffort.length && reasoningEffort != defaultEffort)
+            wire.reasoningEffort = reasoningEffort;
+        auto requestJson = serializeJson(wire);
         auto request = parseJSON(requestJson);
         if (toolsJson.type == JSONType.array)
             request["tools"] = toolsJson;
@@ -175,6 +202,90 @@ struct Provider
             decryptReply(shield, reply);
         return reply;
     }
+}
+
+/// The catalog behind /model and Tab: what the last fetch reported.
+/// Reads never go to the network; only a listing or a switch fetches.
+private string[] modelCatalogIds;
+private MonoTime modelCatalogStamp; /// init marks "never fetched"
+
+/// Read-only view for the completer: the ids the last fetch returned,
+/// empty until something has fetched them.
+string[] cachedModelIds()
+{
+    return modelCatalogIds;
+}
+
+/++
+The provider's model ids: the cache when it was fetched within the TTL,
+a fresh `GET {base}/models` otherwise. The TTL only gates the fetch, so
+a cache at any age still answers a read. A failed fetch leaves the
+cache as it was and raises, so a caller with a fallback (a typed id)
+still has one.
++/
+string[] listModelIds(const Provider provider)
+{
+    const fresh = modelCatalogIds.length
+        && MonoTime.currTime - modelCatalogStamp < modelCatalogTTL;
+    if (!fresh)
+    {
+        modelCatalogIds = fetchModelIds(provider);
+        modelCatalogStamp = MonoTime.currTime;
+    }
+    return modelCatalogIds;
+}
+
+/++
+The plain-text catalog listing /model prints with no picker to show: the
+ids the server reports, the current one marked, and how many more there
+were once the rows run past the limit.
++/
+string formatModelListing(const(string) apiBase, const(string)[] ids,
+    const(string) current)
+{
+    string[] lines = ["models from " ~ apiBase ~ ":"];
+    size_t shown = ids.length;
+    if (shown > modelListLimit)
+        shown = modelListLimit;
+    foreach (const id; ids[0 .. shown])
+        lines ~= "  " ~ id ~ (id == current ? " (current)" : "");
+    if (ids.length > shown)
+        lines ~= "  … " ~ format("%s", ids.length - shown) ~ " more";
+    lines ~= "switch with /model <id>";
+    return lines.join("\n");
+}
+
+/++
+Ask the provider which models it serves, reading `data[].id` out of the
+reply. Anything but a 2xx or a body with no ids raises, which the
+caller turns into its own message.
++/
+private string[] fetchModelIds(const Provider provider)
+{
+    auto http = HTTP();
+    http.method = HTTP.Method.get;
+    http.dataTimeout = modelFetchTimeout;
+    http.operationTimeout = modelFetchTimeout;
+    http.addRequestHeader("Authorization", "Bearer " ~ provider.apiKey);
+    char[] body;
+    try
+        body = rawGet(provider.apiBase ~ modelsPath, http);
+    catch (CurlException e)
+        throw new Exception(stableCurlText(e.msg)); // no handle address in a message
+    auto value = parseJSON(body);
+    auto data = optField(value, "data");
+    if (data is null || data.type != JSONType.array)
+        throw new Exception("no model list from " ~ provider.apiBase);
+    string[] ids;
+    foreach (const item; data.array)
+    {
+        auto id = optField(item, "id");
+        if (id !is null && id.type == JSONType.string)
+            ids ~= id.str;
+    }
+    if (!ids.length)
+        throw new Exception("no model list from " ~ provider.apiBase);
+    return ids;
 }
 
 /// Put the real values back into a reply, so tool dispatch and the
@@ -323,10 +434,35 @@ private char[] rawPost(const string url, const(char)[] body, HTTP http)
     };
     http.url = url;
     http.perform();
-    if (http.statusLine.code < 200 || http.statusLine.code > 299)
-        throw new HTTPStatusException(http.statusLine.code,
-            "HTTP request returned status code " ~ format("%s", http.statusLine.code));
+    ensureSuccess(http.statusLine.code);
     return reply;
+}
+
+/++
+GET with the reply collected as raw bytes. The charset rule rawPost
+documents holds here too: a JSON reply with no `charset=` header would
+otherwise be re-encoded into mojibake.
++/
+private char[] rawGet(const string url, HTTP http)
+{
+    char[] reply;
+    http.onReceive = (ubyte[] chunk) {
+        reply ~= cast(char[]) chunk;
+        return chunk.length;
+    };
+    http.url = url;
+    http.perform();
+    ensureSuccess(http.statusLine.code);
+    return reply;
+}
+
+/// Raise when the reply was not a 2xx, naming the status the way the
+/// caller's own message does.
+private void ensureSuccess(const int code)
+{
+    if (code < 200 || code > 299)
+        throw new HTTPStatusException(code,
+            "HTTP request returned status code " ~ format("%s", code));
 }
 
 /// Send once, retrying transient statuses. Ctrl-C (requestAbandoned)
@@ -765,5 +901,165 @@ version (unittest)
             "{}", http);
         assert(reply.length == body.length, "the reply was transcoded or truncated");
         assert(reply == body, "expected raw UTF-8, got mojibake");
+    }
+}
+
+version (unittest)
+{
+    import std.conv : to;
+    import std.socket : InternetAddress, TcpSocket;
+
+    /++
+    A one-shot stub server for the tests below: it binds an ephemeral
+    port, answers the next request with `reply`, and keeps the request
+    it received. Start it, read `port`, make the call, then `join` --
+    which is safe to call twice so a failing test can still wait on it.
+    +/
+    private final class StubServer
+    {
+        ushort port; /// where the stub listens
+        string request; /// headers and body, as they arrived
+        private Thread worker;
+        private bool joined;
+
+        this(const string reply)
+        {
+            auto listener = new TcpSocket;
+            listener.bind(new InternetAddress("127.0.0.1", 0));
+            listener.listen(1);
+            port = (cast(InternetAddress) listener.localAddress).port;
+            worker = new Thread({
+                scope (exit)
+                    listener.close();
+                auto client = listener.accept();
+                scope (exit)
+                    client.close();
+                char[8192] buf;
+                while (true)
+                {
+                    const got = client.receive(buf);
+                    if (got <= 0)
+                        break;
+                    request ~= buf[0 .. got];
+                    const headerEnd = request.indexOf("\r\n\r\n");
+                    if (headerEnd < 0)
+                        continue;
+                    const declared = request.indexOf("Content-Length: ");
+                    if (declared < 0)
+                        break;
+                    const want = request[declared .. $]
+                        .splitLines[0]["Content-Length: ".length .. $].to!size_t;
+                    if (request.length >= headerEnd + 4 + want)
+                        break;
+                }
+                immutable head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    ~ "Content-Length: " ~ reply.length.to!string
+                    ~ "\r\nConnection: close\r\n\r\n";
+                client.send(cast(const(void)[]) (head ~ reply));
+            });
+            worker.start();
+        }
+
+        /// Wait for the exchange to finish; repeat calls are no-ops.
+        void join()
+        {
+            if (joined)
+                return;
+            joined = true;
+            worker.join();
+        }
+    }
+
+    /// Leave the catalog cache the way a fresh process finds it.
+    private void resetModelCatalog()
+    {
+        modelCatalogIds = null;
+        modelCatalogStamp = MonoTime.init;
+    }
+
+    @("a set reasoning effort rides on the wire, an unset one never does")
+    unittest
+    {
+        immutable body = `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`;
+
+        auto withEffort = new StubServer(body);
+        scope (exit)
+            withEffort.join();
+        auto eager = Provider("m", "http://127.0.0.1:" ~ withEffort.port.to!string ~ "/v1", "k");
+        eager.reasoningEffort = "high";
+        assert(eager.chat([userChatMessage("hi")]).content == "ok");
+        withEffort.join();
+        assert(withEffort.request.indexOf(`"reasoning_effort":"high"`) >= 0,
+            "the effort never reached the request: " ~ withEffort.request);
+
+        auto unset = new StubServer(body);
+        scope (exit)
+            unset.join();
+        auto plain = Provider("m", "http://127.0.0.1:" ~ unset.port.to!string ~ "/v1", "k");
+        assert(plain.chat([userChatMessage("hi")]).content == "ok");
+        unset.join();
+        assert(unset.request.indexOf("reasoning_effort") < 0,
+            "an unset effort must stay off the wire: " ~ unset.request);
+    }
+
+    @("the listing marks the current id and counts what ran past the limit")
+    unittest
+    {
+        import std.algorithm.searching : canFind;
+
+        string[] ids;
+        foreach (i; 0 .. modelListLimit + 5)
+            ids ~= format("m%s", i);
+        const text = formatModelListing("http://127.0.0.1:8080/v1", ids, "m3");
+        assert(text.canFind("models from http://127.0.0.1:8080/v1:"));
+        assert(text.canFind("  m3 (current)"));
+        assert(text.canFind("  m29"), "rows are printed up to the limit");
+        assert(!text.canFind("m30"), "the rows past the limit are not printed");
+        assert(text.canFind("  … 5 more"));
+        assert(text.canFind("switch with /model <id>"));
+
+        // A short list has neither an overflow line nor a stray marker.
+        assert(formatModelListing("http://x/v1", ["a", "b"], "")
+            == "models from http://x/v1:\n  a\n  b\nswitch with /model <id>");
+    }
+
+    @("the catalog is fetched once and read from the cache after that")
+    unittest
+    {
+        resetModelCatalog();
+        auto server = new StubServer(`{"data":[{"id":"alpha"},{"id":"beta"}]}`);
+        scope (exit)
+            server.join();
+        auto provider = Provider("m", "http://127.0.0.1:" ~ server.port.to!string ~ "/v1", "k");
+
+        assert(listModelIds(provider) == ["alpha", "beta"]);
+        server.join();
+        assert(server.request.indexOf("GET /v1/models HTTP/") >= 0, server.request);
+        assert(server.request.indexOf("Authorization: Bearer k") >= 0, server.request);
+        assert(cachedModelIds() == ["alpha", "beta"], "the listing filled the cache");
+
+        // The next read comes from the cache, so the dead server does not
+        // matter: a refetch would raise instead of answering.
+        assert(listModelIds(provider) == ["alpha", "beta"]);
+    }
+
+    @("a failed catalog fetch leaves the cache it already had")
+    unittest
+    {
+        resetModelCatalog();
+        // A port nothing is listening on, so the fetch is refused outright.
+        auto probe = new TcpSocket;
+        probe.bind(new InternetAddress("127.0.0.1", 0));
+        const dead = (cast(InternetAddress) probe.localAddress).port;
+        probe.close();
+        auto provider = Provider("m", "http://127.0.0.1:" ~ dead.to!string ~ "/v1", "k");
+
+        assert(collectException!Exception(listModelIds(provider)) !is null);
+        assert(!cachedModelIds().length, "a failed fetch stores nothing");
+
+        // A fresh cache answers anyway: the TTL gates fetching, not reading.
+        modelCatalogIds = ["seed"];
+        modelCatalogStamp = MonoTime.currTime;
+        assert(listModelIds(provider) == ["seed"]);
     }
 }
