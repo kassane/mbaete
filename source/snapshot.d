@@ -24,6 +24,9 @@ enum maxHistory = 10;
 enum maxSummaryDisplay = 1200;
 /// Character budget for the rendered prompt injection (~1500 tokens).
 enum injectionBudget = 6000;
+/// What a /restore recap says when the summarize call had nothing to read
+/// or came back empty.
+private enum collapsedFallbackSummary = "(context collapsed by user)";
 
 /// Sorted so the invalid-action error lists them alphabetically.
 enum validActions = ["cancel", "restore", "save", "status"];
@@ -39,6 +42,13 @@ private struct HistoryEntry
 {
     string label;
     string summary;
+}
+
+/// The first message a scope may collapse, or the error saying why not.
+private struct ScopeStart
+{
+    long index = -1;
+    string error;
 }
 
 /// Argument lookup mirroring the other tools: null when absent or not an object.
@@ -86,6 +96,15 @@ class SnapshotState
     bool explicitActive;
     string explicitLabel;
     string explicitBeginToolCallId;
+    /// Index-keyed checkpoint, the REPL's /save: where the scope began and
+    /// which conversation generation it was taken against.
+    private bool explicitBeginSaved;
+    private size_t explicitBeginIndex;
+    private size_t saveGeneration;
+    /// Bumped whenever the history is rewritten under an index checkpoint,
+    /// so the next restore refuses the stale index instead of collapsing
+    /// the wrong range.
+    private size_t generation;
     /// Id of the tool result that carried the newest restore, so the next
     /// implicit scope starts after it rather than re-collapsing it.
     string lastRestoreToolCallId;
@@ -108,6 +127,7 @@ class SnapshotState
     void reset()
     {
         clearExplicit();
+        generation = 0;
         lastRestoreToolCallId = null;
         dirtyTools = null;
         history = null;
@@ -117,11 +137,24 @@ class SnapshotState
         injectionDirty = true;
     }
 
+    /++
+    The history was rewritten outside a restore, so an index checkpoint
+    taken against the old one no longer names a real range: the next
+    restore refuses it instead of collapsing the wrong messages.
+    +/
+    void invalidateIndexCheckpoint()
+    {
+        ++generation;
+    }
+
     private void clearExplicit()
     {
         explicitActive = false;
         explicitLabel = null;
         explicitBeginToolCallId = null;
+        explicitBeginSaved = false;
+        explicitBeginIndex = 0;
+        saveGeneration = 0;
     }
 
     /// Handle one call: JSON response, or `error: ...` the model can act on.
@@ -184,6 +217,31 @@ class SnapshotState
         return resp.toJSON();
     }
 
+    /++
+    The REPL's /save: pin the scope to how long the history is right now
+    rather than to a tool-call marker. Returns an error string, or null
+    once the checkpoint is set.
+    +/
+    string saveAtIndex(const(string) label, const size_t index)
+    {
+        if (!label.length)
+            return "error: save requires a non-empty 'label' parameter";
+        if (walkLength(label) > maxLabelLength)
+            return format("error: label exceeds %s character limit", maxLabelLength);
+        if (explicitActive)
+            return format("error: explicit checkpoint already active (label='%s'). Call cancel first.",
+                explicitLabel);
+
+        explicitActive = true;
+        explicitLabel = label;
+        explicitBeginSaved = true;
+        explicitBeginIndex = index;
+        saveGeneration = generation;
+        resetDirty();
+        ++saves;
+        return null;
+    }
+
     private string restoreScope(const(string) summary, ChatMessage[]* box,
         bool force, const(string) toolCallId)
     {
@@ -202,9 +260,10 @@ class SnapshotState
                     ~ "or `snapshot cancel` to keep context.", join(names, ", "));
         }
 
-        long startIdx;
-        if (auto err = resolveStart(box, startIdx))
-            return err;
+        auto start = resolveStart(box);
+        if (start.error.length)
+            return start.error;
+        const long startIdx = start.index;
 
         // The current turn's assistant message (which issued this restore)
         // and any earlier tool results in the same batch are excluded:
@@ -228,6 +287,57 @@ class SnapshotState
             return resp.toJSON();
         }
 
+        return finishRestore(summary, box, startIdx, endIdx, force, toolCallId);
+    }
+
+    /++
+    The REPL's /restore: the scope runs to the end of the history, so no
+    trailing tool call has to be skipped, and the summary comes from the
+    model rather than from a tool argument. The answer is the same JSON
+    the tool path gives, or `error: ...`, or `nothing to collapse`.
+    +/
+    string restoreForRepl(ChatMessage[]* box, string delegate(const(string)) summarize)
+    {
+        if (box is null)
+            return "error: restore requires access to the message list";
+        auto start = resolveStart(box);
+        if (start.error.length)
+            return start.error;
+        const long startIdx = start.index;
+
+        auto m = *box;
+        const long endIdx = cast(long) m.length;
+        if (endIdx - startIdx <= 0)
+            return "nothing to collapse";
+
+        // The scope as the text the summarize call reads: one line per
+        // message, and an empty content left out the way the reference
+        // builds it.
+        string[] lines;
+        foreach (i; startIdx .. endIdx)
+        {
+            const content = m[i].getAllTextContent();
+            if (content.length)
+                lines ~= "[" ~ m[i].role ~ "] " ~ content;
+        }
+        string summary = lines.length ? summarize(lines.join("\n")) : null;
+        if (!summary.length)
+            summary = collapsedFallbackSummary;
+        if (walkLength(summary) > maxSummaryLength)
+            return format("error: summary exceeds %s character limit", maxSummaryLength);
+
+        return finishRestore(summary, box, startIdx, endIdx, true, null);
+    }
+
+    /++
+    What both restore paths share once the scope is known: size it, splice
+    the recap in, keep the history entry and move the metrics.
+    +/
+    private string finishRestore(const(string) summary, ChatMessage[]* box,
+        const long startIdx, const long endIdx, const bool force,
+        const(string) toolCallId)
+    {
+        auto m = *box;
         const turnsCollapsed = endIdx - startIdx;
         size_t tokensBefore;
         foreach (i; startIdx .. endIdx)
@@ -270,15 +380,22 @@ class SnapshotState
     }
 
     /++
-    Index of the first message the scope may collapse, written to `start`
-    on success; an error string (empty when fine) otherwise. An explicit
-    checkpoint keys off its tool_call_id marker and skips sibling results
-    from the same batch; otherwise the newest user message or restore
-    boundary wins.
+    Index of the first message the scope may collapse, or the error string
+    saying why there is none. An explicit checkpoint keys off its
+    tool_call_id marker and skips sibling results from the same batch, or
+    off the message count /save pinned when the history has not moved
+    since; otherwise the newest user message or restore boundary wins.
     +/
-    private string resolveStart(ChatMessage[]* box, ref long start)
+    private ScopeStart resolveStart(ChatMessage[]* box)
     {
         auto m = *box;
+        if (explicitActive && explicitBeginSaved)
+        {
+            if (saveGeneration != generation || explicitBeginIndex > m.length)
+                return ScopeStart(-1,
+                    "error: checkpoint invalidated (context was modified). Use /unsave.");
+            return ScopeStart(cast(long) explicitBeginIndex, null);
+        }
         if (explicitActive && explicitBeginToolCallId.length)
         {
             foreach (i; 0 .. m.length)
@@ -287,12 +404,12 @@ class SnapshotState
                 {
                     while (i + 1 < m.length && m[i + 1].role == "tool")
                         ++i;
-                    start = i + 1;
-                    return null;
+                    return ScopeStart(i + 1, null);
                 }
             }
-            return "error: explicit checkpoint marker was removed (likely by compaction). "
-                ~ "Call `snapshot cancel` and try again.";
+            return ScopeStart(-1,
+                "error: explicit checkpoint marker was removed (likely by compaction). "
+                ~ "Call `snapshot cancel` and try again.");
         }
 
         long lastUserIdx = -1, lastRestoreIdx = -1;
@@ -313,12 +430,16 @@ class SnapshotState
         if (lastRestoreIdx > boundary)
             boundary = lastRestoreIdx;
         if (boundary < 0)
-            return "error: no implicit checkpoint found (no user message in history)";
-        start = boundary + 1;
-        return null;
+            return ScopeStart(-1,
+                "error: no implicit checkpoint found (no user message in history)");
+        return ScopeStart(boundary + 1, null);
     }
 
-    private string cancelCheckpoint()
+    /++
+    Drop the active checkpoint. The JSON answer is the tool's; the REPL's
+    /unsave reads `status` and `label` out of it the same way.
+    +/
+    string cancelCheckpoint()
     {
         if (!explicitActive)
         {

@@ -4,6 +4,18 @@
 
 Added:
 
+- The prompt takes a batch of session commands (`source/app.d`,
+  `source/input.d`): `/add-dir` and `/add-dir-ro` validate a path argument
+  (empty, not-a-directory and filesystem-root refusals match the reference
+  wording) and grant the directory to the write or read-only whitelist,
+  announcing new write grants to connected MCP servers; `/extend` doubles
+  the turn cap with no argument or sets it from a number, refusing anything
+  under one; `/copy` sends the last assistant answer to pbcopy, wl-copy or
+  xclip and reports what happened; `/save`, `/unsave` and `/restore` drive
+  the snapshot checkpoints from the prompt -- pin, cancel, and collapse the
+  conversation since the last boundary into a short model recap that runs
+  cold and capped regardless of the session's own settings.
+
 - The prompt switches model and reasoning effort (`source/app.d`,
   `source/provider.d`): `/model` lists what the server reports with the
   current id marked, switches to one of them matched case-insensitively

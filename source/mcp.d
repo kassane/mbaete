@@ -512,8 +512,11 @@ private string fileUri(const(string) path)
 private JSONValue initializeParams(const(string) clientName,
     const(string) clientVersion, const(McpRoot[]) roots)
 {
+    // The roots capability is claimed only when there is a list to give,
+    // and with list_changed so a grant made mid-session can be announced.
     JSONValue caps = roots.length
-        ? JSONValue(["roots": JSONValue.emptyObject]) : JSONValue.emptyObject;
+        ? JSONValue(["roots": JSONValue(["listChanged": JSONValue(true)])])
+        : JSONValue.emptyObject;
     return JSONValue([
         "protocolVersion": JSONValue(mcpProtocolVersion),
         "capabilities": caps,
@@ -591,6 +594,23 @@ interface McpTransportConn
     JSONValue request(const(string) method, JSONValue params, int timeoutMs);
     void notify(const(string) method);
     void close();
+    /// One more directory grant, announced because the handshake claimed
+    /// roots/list_changed.
+    void addRoot(const(McpRoot) root);
+}
+
+/++
+Put one more root on a connection's list and tell it the list moved. A
+root already held is neither repeated nor re-announced.
++/
+private void announceRoot(McpTransportConn conn, ref McpRoot[] roots,
+    const(McpRoot) root)
+{
+    foreach (const held; roots)
+        if (held.uri == root.uri)
+            return;
+    roots ~= McpRoot(root.uri, root.name);
+    conn.notify("notifications/roots/list_changed");
 }
 
 /++
@@ -688,6 +708,11 @@ class McpConnection : McpTransportConn
             "jsonrpc": JSONValue("2.0"),
             "method": JSONValue(method.idup),
         ]));
+    }
+
+    override void addRoot(const(McpRoot) root)
+    {
+        announceRoot(this, roots, root);
     }
 
     /// Close stdin, give the server a bounded grace, then escalate.
@@ -1011,6 +1036,11 @@ class McpHttpConnection : McpTransportConn
         {
             // A dropped notification never blocks the loop.
         }
+    }
+
+    override void addRoot(const(McpRoot) root)
+    {
+        announceRoot(this, roots, root);
     }
 
     override void close()
@@ -1811,6 +1841,9 @@ class McpClient
     private string baseDir;
     private bool flattenSchemas;
     private McpRoot[] roots;
+    /// True when the handshake gave servers a roots list to watch, so a
+    /// later grant is worth announcing (reference: _advertise_roots).
+    private bool advertiseRoots;
     private McpTransportConn[string] conns;
     private string[] usedNames;
     private string[] mutatingNames;
@@ -1827,9 +1860,36 @@ class McpClient
         this.roots = roots;
     }
 
+    /++
+    Grant one more directory to the servers, as /add-dir does to us:
+    dedupe by URI against what we already hold, append it, and let every
+    live connection know the list moved — but only when the handshake
+    gave them a list to watch in the first place.
+    +/
+    void addRoot(const(string) path)
+    {
+        foreach (root; normalizeRoots([path]))
+        {
+            bool held;
+            foreach (const other; roots)
+                if (other.uri == root.uri)
+                    held = true;
+            if (held)
+                continue;
+            roots ~= root;
+            if (!advertiseRoots)
+                continue;
+            foreach (conn; conns)
+                conn.addRoot(root);
+        }
+    }
+
     /// Spawn/connect, handshake and list every server; failures warn, never throw.
     void connectAll()
     {
+        // The reference freezes this before the first connection: servers
+        // only hear about later grants when startup handed them a list.
+        advertiseRoots = roots.length > 0;
         foreach (cfg; configs)
         {
             McpTransportConn conn;

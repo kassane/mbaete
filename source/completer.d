@@ -166,7 +166,7 @@ version (unittest)
             if (name[0] == '/')
                 slashed++;
         assert(got.length == slashed);
-        assert(got[0].text == "/clear"); // sorted, and the group comes first
+        assert(got[0].text == "/add-dir"); // sorted, and the group comes first
 
         // The name is settled by a space, so no command is offered; a
         // command with nothing to complete for its argument stays empty.

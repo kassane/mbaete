@@ -10,7 +10,7 @@ import std.file : exists, getAttributes, isDir, isFile, mkdirRecurse, remove;
 import std.format : format;
 import std.json : JSONException, JSONType, JSONValue, parseJSON;
 import std.path : buildPath, isAbsolute, relativePath;
-import std.process : environment;
+import std.process : Redirect, environment, pipeProcess;
 import std.random : uniform;
 import std.string : fromStringz, indexOf, strip, toStringz, toLower;
 
@@ -860,6 +860,70 @@ private bool isExecutableFile(const(char)[] path)
     }
     catch (Exception)
         return false;
+}
+
+/// Seconds /copy waits on the clipboard utility before killing it.
+enum clipboardTimeoutSeconds = 5;
+/// Milliseconds between the polls of that wait.
+enum clipboardPollMs = 20;
+
+/++
+Copy `text` to the system clipboard, best-effort and platform-dependent
+the way the reference's /copy is: pbcopy where the platform has it, then
+wl-copy and xclip. Returns null once the utility took the text, or the
+message to show the user.
++/
+// @trusted like captureProcess: the waitpid status word needs the local's
+// address, which -preview=safer bans in default-safe code.
+string copyToClipboard(const(string) text) @trusted
+{
+    if (!text.length)
+        return "nothing to copy — no output yet.";
+
+    string[] args;
+    version (OSX)
+        args = ["pbcopy"];
+    else
+    {
+        const path = searchPath();
+        if (whichOnPath("wl-copy", path).length)
+            args = ["wl-copy"];
+        else if (whichOnPath("xclip", path).length)
+            args = ["xclip", "-selection", "clipboard"];
+        else
+            return "no clipboard utility found (install xclip or wl-clipboard).";
+    }
+
+    try
+    {
+        auto pipes = pipeProcess(args, Redirect.stdin);
+        pipes.stdin.rawWrite(text);
+        pipes.stdin.close();
+
+        const deadline = MonoTime.currTime + dur!"seconds"(clipboardTimeoutSeconds);
+        while (true)
+        {
+            int statusWord;
+            const reaped = waitpid(pipes.pid.processID, &statusWord, WNOHANG);
+            if (reaped == pipes.pid.processID)
+            {
+                if (WIFEXITED(statusWord) && WEXITSTATUS(statusWord) == 0)
+                    return null;
+                return format("clipboard copy failed: exit code %s",
+                    WIFEXITED(statusWord) ? WEXITSTATUS(statusWord) : -1);
+            }
+            if (MonoTime.currTime >= deadline)
+            {
+                killTree(pipes.pid.processID);
+                waitpid(pipes.pid.processID, &statusWord, 0);
+                return format("clipboard copy failed: timed out after %ss",
+                    clipboardTimeoutSeconds);
+            }
+            Thread.sleep(dur!"msecs"(clipboardPollMs));
+        }
+    }
+    catch (Exception e)
+        return format("clipboard copy failed: %s", e.msg);
 }
 
 /++

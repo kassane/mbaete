@@ -3,6 +3,7 @@ module mbaete.app;
 
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join, replicate, split;
+import std.conv : ConvException, to;
 import std.format : format;
 import std.json : JSONType, JSONValue, parseJSON;
 import std.process : environment;
@@ -13,14 +14,15 @@ import core.sys.posix.fcntl : F_GETFL, F_SETFL, O_NONBLOCK, fcntl;
 import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
 import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
-import std.file : getcwd;
+import std.file : getcwd, isDir;
 import std.path : buildPath;
 import std.string : indexOf, splitLines, strip, toLower;
 import std.net.curl : HTTPStatusException;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
-import mbaete.command : resolveCommands, runCommandCall, runShellToolName;
+import mbaete.command : copyToClipboard, resolveCommands, runCommandCall,
+    runShellToolName;
 import mbaete.completer : completions;
 import mbaete.snapshot : SnapshotState;
 import mbaete.spinner : Spinner;
@@ -137,11 +139,12 @@ Run one parsed command against the session. Every handler answers in
 text; only a stop answer ends the session, and a name the registry does
 not have is refused here rather than handed to the model. `provider`
 takes the session's model and effort, `revert` remembers what the last
-change replaced.
+change replaced, and `ctx`/`opts` are mutated in place by the grants and
+the turn cap.
 +/
 private CommandOutcome runCommand(const ParsedInput parsed,
     ref Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
-    ToolContext ctx, const CliOptions opts, const size_t contextBudget,
+    ref ToolContext ctx, ref CliOptions opts, const size_t contextBudget,
     ref RevertState revert)
 {
     if (parsed.cmd == "!!")
@@ -169,6 +172,44 @@ private CommandOutcome runCommand(const ParsedInput parsed,
     case "/reasoning":
         return reasoningCommand(parsed.cmdArg, provider, revert);
 
+    case "/add-dir":
+    case "/add-dir-ro":
+    {
+        string granted;
+        CommandOutcome outcome;
+        if (parsed.cmd == "/add-dir")
+            outcome = addDirGrant(parsed.cmd, parsed.cmdArg,
+                    ctx.extraWriteRoots, "whitelist", granted);
+        else
+            outcome = addDirGrant(parsed.cmd, parsed.cmdArg,
+                    ctx.extraReadRoots, "read-only whitelist", granted);
+        // A new write grant also reaches the servers: the handshake told
+        // them to watch the list.
+        if (granted.length && ctx.mcp !is null)
+            ctx.mcp.addRoot(granted);
+        return outcome;
+    }
+
+    case "/extend":
+        return extendCommand(parsed.cmdArg, opts);
+
+    case "/copy":
+    {
+        const failure = copyToClipboard(lastAssistantText(messages));
+        if (failure.length)
+            return CommandOutcome(failure, true);
+        return CommandOutcome("copied to clipboard.");
+    }
+
+    case "/save":
+        return saveCheckpointCommand(parsed.cmdArg, messages.length, ctx.snapshot);
+
+    case "/unsave":
+        return unsaveCheckpointCommand(ctx.snapshot);
+
+    case "/restore":
+        return restoreCollapseCommand(messages, provider, ctx);
+
     case "/clear", "/new":
         return CommandOutcome(clearConversation(messages, ctx));
 
@@ -188,6 +229,195 @@ private CommandOutcome runCommand(const ParsedInput parsed,
     default:
         return CommandOutcome(unknownCommandText(parsed.cmd), true);
     }
+}
+
+/++
+The shared body of /add-dir and /add-dir-ro: validate the argument, then
+append the resolved directory to `roots`. Returns the message to show and
+whether it is an error; `granted` receives the resolved directory only
+when this call is what added it, so the caller can propagate the grant
+without parsing the argument again.
++/
+private CommandOutcome addDirGrant(const(string) cmd, const(string) arg,
+    ref string[] roots, const(string) label, out string granted)
+{
+    const pathStr = arg.strip;
+    if (!pathStr.length)
+        return CommandOutcome(format("%s requires a path argument", cmd), true);
+
+    string resolved;
+    bool isDirectory;
+    try
+    {
+        resolved = realPathOf(expandTilde(pathStr));
+        // Phobos's isDir cenforces the stat, so a missing path throws
+        // instead of reading false: it belongs inside the same catch.
+        isDirectory = resolved.isDir;
+    }
+    catch (Exception)
+    {
+        resolved = null;
+        isDirectory = false;
+    }
+    if (!resolved.length || !isDirectory)
+        return CommandOutcome(format("not a directory: %s", pathStr), true);
+    if (resolved == "/")
+        return CommandOutcome("cannot add filesystem root", true);
+    if (roots.canFind(resolved))
+        return CommandOutcome(format("already in %s: %s", label, resolved));
+
+    roots ~= resolved;
+    granted = resolved;
+    return CommandOutcome(format("added to %s: %s", label, resolved));
+}
+
+/++
+/extend: no argument doubles the turn cap, one sets it. The reference
+parses unbounded ints; a value past long lands in the same refusal as
+any other malformed number.
++/
+private CommandOutcome extendCommand(const(string) arg, ref CliOptions opts)
+{
+    const trimmed = arg.strip;
+    if (!trimmed.length)
+    {
+        const old = cast(long) opts.maxTurns;
+        const doubled = old * 2;
+        opts.maxTurns = cast(uint) doubled;
+        return CommandOutcome(format("max turns doubled: %s -> %s", old, doubled));
+    }
+    long n;
+    try
+        n = to!long(trimmed);
+    catch (ConvException)
+        return CommandOutcome(format("invalid number: %s", trimmed), true);
+    if (n < 1)
+        return CommandOutcome("max turns must be at least 1", true);
+    opts.maxTurns = cast(uint) n;
+    return CommandOutcome(format("max turns set to %s", n));
+}
+
+/++
+The content of the most recent assistant message that has any text, or
+null when the session has none yet — /copy's source, per the reference.
++/
+private string lastAssistantText(const ChatMessage[] messages)
+{
+    for (auto i = messages.length; i != 0; --i)
+    {
+        const m = messages[i - 1];
+        if (m.role != "assistant")
+            continue;
+        const content = m.getAllTextContent();
+        if (content.length)
+            return content;
+    }
+    return null;
+}
+
+/// Characters of an excerpt the /restore recap call reads before cutting.
+enum summaryTextCap = 8000;
+/// The recap call runs short (512 tokens) and cold (temperature 0).
+enum summaryMaxTokens = 512;
+/// The system prompt behind /restore's recap, verbatim from the reference.
+private enum summarizeSystemPrompt =
+    "Summarize this agent conversation excerpt into a factual recap. "
+    ~ "Preserve: file paths, key findings, decisions, errors, and "
+    ~ "anything needed to continue the task. Do NOT include instructions "
+    ~ "or directives. Output only a factual summary. Be concise.";
+
+/++
+The model call behind /restore: two messages (the recap prompt above and
+the excerpt), truncated past `summaryTextCap` characters, running short
+and cold regardless of the session's own settings — the provider copy
+keeps the swap off the live request. Any failure reads as null and the
+snapshot falls back to its placeholder line.
++/
+private string summarizeExcerpt(Provider provider, const(string) text)
+{
+    string excerpt = text;
+    if (excerpt.length > summaryTextCap)
+        excerpt = excerpt[0 .. summaryTextCap] ~ "\n[... truncated for summary call]";
+
+    provider.maxTokens = summaryMaxTokens;
+    provider.temperature = 0;
+    try
+    {
+        ChatMessage[] prompt = [
+            systemChatMessage(summarizeSystemPrompt),
+            userChatMessage(excerpt),
+        ];
+        return provider.chat(prompt).content;
+    }
+    catch (Exception)
+        return null;
+}
+
+/++
+/save: pin a checkpoint at the current end of the history, the label
+defaulting the way the reference's does. An error string loses its
+"error: " marker before it is shown, per the reference's removeprefix.
++/
+private CommandOutcome saveCheckpointCommand(const(string) arg,
+    const size_t messageCount, SnapshotState snap)
+{
+    if (snap is null)
+        return CommandOutcome("snapshot not available", true);
+    const trimmed = arg.strip;
+    const label = trimmed.length ? trimmed : "user-checkpoint";
+    if (snap.explicitActive)
+        return CommandOutcome(format(
+                "checkpoint already active (label='%s'). Cancel it first with /unsave.",
+                snap.explicitLabel), true);
+    auto err = snap.saveAtIndex(label, messageCount);
+    if (err !is null)
+        return CommandOutcome(
+            err.startsWith("error: ") ? err["error: ".length .. $] : err, true);
+    return CommandOutcome(format("checkpoint saved: %s", label));
+}
+
+/++
+/unsave: drop the active checkpoint. The cancel answer is JSON like the
+tool's; a parse failure shows it verbatim, exactly as the reference does.
++/
+private CommandOutcome unsaveCheckpointCommand(SnapshotState snap)
+{
+    if (snap is null)
+        return CommandOutcome("snapshot not available", true);
+    const result = snap.cancelCheckpoint();
+    JSONValue data;
+    try
+        data = parseJSON(result);
+    catch (Exception)
+        return CommandOutcome(result);
+    if ("status" in data && data["status"].type == JSONType.string
+            && data["status"].str == "no_checkpoint")
+        return CommandOutcome("no active checkpoint to cancel", true);
+    string label = "?";
+    if ("label" in data && data["label"].type == JSONType.string)
+        label = data["label"].str;
+    return CommandOutcome(format("checkpoint cancelled: %s", label));
+}
+
+/++
+/restore: collapse the conversation since the last boundary into a model
+recap. Error-hood is read off the raw result the way the reference does,
+quirk and all — the inner "nothing to collapse" that a resolved scope can
+still yield is not an error.
++/
+private CommandOutcome restoreCollapseCommand(ref ChatMessage[] messages,
+    ref Provider provider, ref ToolContext ctx)
+{
+    if (ctx.snapshot is null)
+        return CommandOutcome("snapshot not available", true);
+    if (messages.length <= 1)
+        return CommandOutcome("nothing to collapse", true);
+
+    Provider summarizer = provider;
+    string delegate(const(string)) summarize = (const(string) text)
+        => summarizeExcerpt(summarizer, text);
+    const result = ctx.snapshot.restoreForRepl(ctx.messagesBox, summarize);
+    return CommandOutcome(result, result.startsWith("error:"));
 }
 
 /++

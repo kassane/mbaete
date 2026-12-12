@@ -41,8 +41,13 @@ without being listed, or listed without being run.
 +/
 enum CommandInfo[string] inputCommands = [
     "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>"),
+    "/add-dir": CommandInfo("Grant read+write access to a directory", "<path>", "dir_path"),
+    "/add-dir-ro": CommandInfo("Grant read-only access to a directory", "<path>",
+        "dir_path"),
     "/clear": clearInfo,
+    "/copy": CommandInfo("Copy last output to clipboard"),
     "/exit": exitInfo,
+    "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
     "/help": CommandInfo("Show this help message"),
     "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
         "[name|-]", "model"),
@@ -51,8 +56,11 @@ enum CommandInfo[string] inputCommands = [
     "/reasoning": CommandInfo("Set the reasoning effort for the session (no arg = show, - = revert)",
         "[level|-]", "reasoning"),
     "/remember": CommandInfo("Add a durable project fact to AGENTS.md", "<text>"),
+    "/restore": CommandInfo("Summarize & collapse since checkpoint"),
+    "/save": CommandInfo("Set a context checkpoint", "[label]"),
     "/status": CommandInfo("Show session stats (model, context, tools, mode)"),
     "/tools": CommandInfo("List all available tools"),
+    "/unsave": CommandInfo("Cancel active checkpoint"),
 ];
 
 /++
@@ -202,6 +210,19 @@ version (unittest)
         const text = commandHelp();
         assert(text.canFind("/model [name|-]"));
         assert(text.canFind("/reasoning [level|-]"));
+    }
+
+    @("the canonical checkpoint and whitelist commands are all listed")
+    unittest
+    {
+        foreach (const name; ["/save", "/unsave", "/restore", "/add-dir",
+            "/add-dir-ro", "/extend", "/copy"])
+            assert(name in inputCommands, name);
+        assert(inputCommands["/extend"].arg == "[N]");
+        assert(inputCommands["/save"].arg == "[label]");
+        assert(inputCommands["/add-dir"].argType == "dir_path");
+        assert(inputCommands["/add-dir-ro"].argType == "dir_path");
+        assert(!inputCommands["/copy"].argType.length);
     }
 
     @("the outer blank lines go and the middle ones stay")
