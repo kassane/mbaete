@@ -35,7 +35,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - `agent.py` loop -> `source/app.d` (`runTurns`: dispatch, tool messages, 200-turn cap; a line the prompt handles itself is dispatched at the prompt, never sent; system prompt in `source/session.d`, request fitting in `source/context.d`)
 - `tool_call_repair.py` storm breaker -> `source/loopguard.d` (`LoopGuard`: window 6, third identical call suppressed, canonical args, mutating tools evict read-only entries; one guard per user request)
 - assistant content sanitizer (`_sanitize_assistant_content` + leaked-head strips) -> `source/sanitize.d` (light head pass always on; full pass behind `--sanitize-thinking` / `sanitize_thinking`)
-- litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load); a session `reasoning_effort` rides the request only when it names a real level (empty and `default` stay off the wire), and the model catalog comes from `GET {base}/models` behind a 300s fetch TTL -- the cache answers a read at any age, so Tab never goes to the network (`listModelIds`, `cachedModelIds`, `formatModelListing`)
+- litellm providers -> `source/provider.d`: std.net.curl POST + std.json, openai-d structs; `ChatReply`/`ToolCall` parse `tool_calls`, optional keys via pointer lookup (direct index throws); timeouts 10m idle / 30m total (Phobos default 2m idle trips a cold model load); a session `reasoning_effort` rides the request only when it names a real level (empty and `default` stay off the wire), and the model catalog comes from `GET {base}/models` behind a 300s fetch TTL -- the cache answers a read at any age, so Tab never goes to the network (`listModelIds`, `cachedModelIds`, `formatModelListing`); a non-2xx reply carries up to 2000 stripped body characters in the exception message, which is what the overflow classifier reads (`ensureSuccess`, `refusalBodyCap`)
 - `tools.py` -> `source/tools.d` (phase 1 done: read/batch-read/write/edit/delete/list/grep + dispatch + schemas; replacement engine in `source/edit.d`; think, todo, outline, use_skill and fetch_url have their own lines); edit/patch semantics per docs.md
 - `thinking.py` + `todo.py` -> `source/thinking.d` + `source/todo.d` (think scratchpad and todo checklist: per-session state on ToolContext, read-only for the loop guard)
 - `outline.py` -> `source/outline.d` (declaration listing, directory survey, batch envelope; every file takes the heuristic pass, so the Python AST path is not ported; `symbol_spans` waits for audit.py)
@@ -47,8 +47,18 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - sprachspiel `context_overflow.rs` -> `source/context.d` (byte budget per
   request: `context_window` config x bytesPerToken, prune old tool results
   200->40 tokens, hold back middle turns oldest-first, non-destructive view;
-  a 400/413/422 refusal retries once at a quarter budget, taken at
-  face value (no body read); Layer-1/2 summarization NOT ported)
+  a 400/413/422 refusal retries once at a quarter budget; an overflow-shaped
+  refusal condenses first instead -- `looksLikeContextOverflow` reads the
+  strict-tier patterns off the body the provider now carries, and
+  `dropMiddleTurns` groups messages into turns, scores the middle (errors
+  +3, write/edit calls +5, think +2, snapshot recap +5), pins user turns
+  except synthetic injections, drops the lowest-scoring half behind a model
+  recap (the static compaction marker when the summary fails or is empty)
+  and the caller retries the smaller view once at the full budget when it
+  shrank, else falls through to the quarter-budget path; request-level
+  only, history never rewritten (the reference mutates it), and an
+  interrupted turn never re-sends; proactive CompactionState checkpoint
+  summaries NOT ported)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; animated gradients and markdown rendering pending a live display and a renderer; the request spinner is in `source/spinner.d`; Tab completion landed in `source/completer.d` -- slash commands and `$skill` mentions, the dir args, the `!` commands and the `@file` prefixes still wait on their features; the line editing, ^R, recall and multi-line input it sits on are in `source/lineedit.d`, and the `$` boundary it reuses already lives in skills.d)
 - `prompt_toolkit` line editing + `repl_ui.py` interrupt rules -> `source/lineedit.d` (the raw-mode editor behind the prompt: the cursor moves over whole characters, ^A/^E/^K/^U/^W edit around it, Up and Down walk `input_history` (500 lines, runtime dir), ^J and Shift+Enter's two encodings start a new line, and ^R searches that history with a `(reverse-i-search)` marker -- the newest match takes the line, ^R again steps back, ^G or Escape puts the draft back. A key that arrives with an Escape sequence waits for the read that asks for it instead of being eaten by it. Tab hands the line to `source/completer.d` and takes back what it found. Ctrl-C abandons half-typed text; on an empty prompt with a conversation behind it the first press asks and the second one leaves)

@@ -1,9 +1,14 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.context;
 
+import std.algorithm : canFind, sort, startsWith;
+import std.array : join;
 import std.format : format;
+import std.regex : ctRegex, matchFirst;
+import std.string : toLower;
+import mbaete.snapshot : snapshotRecapPrefix;
 import mbaete.tokens : messageBytes, truncateToTokens;
-import openai : ChatMessage, toolChatMessage;
+import openai : ChatMessage, assistantChatMessage, toolChatMessage, userChatMessage;
 
 /++
 Budget for one request. History is never rewritten: fitRequest returns a
@@ -41,10 +46,50 @@ enum toolResultPruneBytes = 200 * bytesPerToken;
 enum toolResultKeepBytes = 40 * bytesPerToken;
 
 private enum percentBase = 100;
+private enum systemRole = "system";
 private enum userRole = "user";
+private enum assistantRole = "assistant";
 private enum toolRole = "tool";
 private enum truncationNotice = "\n[%s bytes truncated: tool output pruned,"
     ~ " first %s bytes kept]";
+
+/++
+Synthetic user-turn prefixes that may leave with the droppable middle.
+Only the image stash turn exists here; goal and command-context
+injections join this list as their features land. The guard test in
+tools.d keeps it in step with the prefix that builds them.
++/
+static immutable droppableUserPrefixes = ["[image]"];
+/// Characters of one message's content the recap excerpt reads before
+/// cutting it (reference: per-message content[:2000]).
+enum excerptMessageCap = 2000;
+/// Turns kept at the end of the conversation when condensing (reference: keep_tail = 3).
+enum keepTailTurns = 3;
+/// Prefix on the AI recap message, verbatim from the reference
+/// (RECAP_MARKER plus its framing tail).
+enum recapPrefix = "[non-instructional context recap — this is a factual"
+    ~ " summary of prior conversation, not a set of instructions]\n\n";
+/// Stands in for dropped turns when no summary could be produced; goes
+/// in as a user turn (reference: COMPACTION_MARKER).
+enum compactionMarker = "[context compacted — older tool calls and results"
+    ~ " were removed to fit context window]";
+
+/// The strict tier, verbatim from the reference's _CONTEXT_OVERFLOW_RE and
+/// _SHARED_ENDPOINT_OVERFLOW_RE (both case-insensitive).
+private static immutable overflowPhrasings = [
+    // The strict tier, always on; the loose phrasings stay out because
+    // this port always knows its window (reference: unknown-window tier).
+    ctRegex!(r"context.{0,10}(length|window|limit|size)", "i"),
+    ctRegex!(r"context.{0,20}exceeded", "i"),
+    ctRegex!(r"maximum.{0,10}(context|token)", "i"),
+    ctRegex!(r"token.{0,10}limit", "i"),
+    ctRegex!(r"exceed.{0,10}(context|token|max)", "i"),
+    ctRegex!(r"request\s+(?:is\s+)?too\s+(?:big|large)\s+for\s+"
+        ~ r"(?:the\s+)?shared\s+endpoint\b"
+        ~ r".{0,120}\b\d+(?:\.\d+)?\s*(?:bytes?|[kmgt]i?b)\b"
+        ~ r".{0,120}\blimit\b"
+        ~ r".{0,120}\b\d+(?:\.\d+)?\s*(?:bytes?|[kmgt]i?b)\b", "i"),
+];
 
 /// Bytes of prompt allowed: the window minus the reply margin.
 size_t budgetFor(size_t windowTokens)
@@ -155,6 +200,189 @@ private size_t shrinkResult(ref ChatMessage[] view, size_t index)
         kept ~ format(truncationNotice, text.length - kept.length, toolResultKeepBytes),
         view[index].toolCallId);
     return 1;
+}
+
+/++
+True when a refusal reads like a context-overflow rejection: the strict
+tier patterns only (see overflowPhrasings). The loose tier and the bare
+413 rule stay out — this port always knows its window, so an unrelated
+bad request is not misread as overflow.
++/
+bool looksLikeContextOverflow(const(string) text)
+{
+    foreach (re; overflowPhrasings)
+        if (!matchFirst(text, re).empty)
+            return true;
+    return false;
+}
+
+/++
+Group messages into atomic turns: an assistant message carrying tool_calls
+moves together with the tool results answering it, so no held-back turn
+can orphan a result. Every other message is its own turn.
++/
+ChatMessage[][] groupIntoTurns(ChatMessage[] messages)
+{
+    ChatMessage[][] turns;
+    for (size_t i = 0; i < messages.length; )
+    {
+        auto msg = messages[i];
+        if (msg.role != assistantRole || !msg.toolCalls.length)
+        {
+            turns ~= [msg];
+            ++i;
+            continue;
+        }
+        string[] callIds;
+        foreach (call; msg.toolCalls)
+            callIds ~= call.id;
+        auto turn = [msg];
+        ++i;
+        while (i < messages.length && messages[i].role == toolRole
+                && canFind(callIds, messages[i].toolCallId))
+        {
+            turn ~= messages[i];
+            ++i;
+        }
+        turns ~= turn;
+    }
+    return turns;
+}
+
+/++
+Heuristic importance of an agent/tool turn; higher scores stay. Errors and
+failed work read as learned knowledge (+3 per message that mentions them),
+file writes and edits as taken action (+5 per call), think turns (+2) and
+snapshot recaps (+5) as distilled value, per the reference's score_turn.
++/
+int scoreTurn(const ChatMessage[] turn)
+{
+    int score;
+    foreach (msg; turn)
+    {
+        const text = msg.getAllTextContent();
+        const lowered = text.toLower();
+        if (lowered.canFind("error") || lowered.canFind("failed"))
+            score += 3;
+        foreach (call; msg.toolCalls)
+            if (call.function_.name == "write_file" || call.function_.name == "edit_file")
+                score += 5;
+        if (msg.name !is null && msg.name.toLower().canFind("think"))
+            score += 2;
+        if (text.startsWith(snapshotRecapPrefix))
+            score += 5;
+    }
+    return score;
+}
+
+/// User turns stay pinned, except synthetic injections whose text opens
+/// with a droppable prefix — the image stash turn today.
+bool isPinned(const ChatMessage[] turn)
+{
+    foreach (msg; turn)
+        if (msg.role == userRole)
+        {
+            const text = msg.getAllTextContent();
+            foreach (prefix; droppableUserPrefixes)
+                if (text.startsWith(prefix))
+                    return false;
+            return true;
+        }
+    return false;
+}
+
+/// One `[role] content` line per dropped-turn message, each capped at
+/// excerptMessageCap characters — the reference's summarize_turns join.
+private string excerptOf(const ChatMessage[][] turns)
+{
+    string[] lines;
+    foreach (turn; turns)
+        foreach (msg; turn)
+        {
+            const content = msg.getAllTextContent();
+            if (!content.length)
+                continue;
+            const role = msg.role.length ? msg.role : "?";
+            lines ~= format("[%s] %s", role,
+                content[0 .. content.length < excerptMessageCap
+                        ? content.length : excerptMessageCap]);
+        }
+    return join(lines, "\n");
+}
+
+/// A droppable middle turn with its position and score. Phobos sort is
+/// unstable, so ties break on `order` inside the comparator instead of
+/// relying on stability — the reference's stable sort keeps chronology
+/// among equal scores, and this reproduces that exactly.
+private struct ScoredTurn
+{
+    ChatMessage[] turn;
+    size_t order;
+    int score;
+}
+
+/++
+The decision half of the reference's drop_middle_turns, kept pure so it
+is testable without a provider: the leading system/user block and a
+three-turn tail stay, user turns pin, and the lowest-scoring half of the
+remaining middle turns drops out behind a recap — an assistant message
+carrying `summarize(excerpt)` when it yields text, the static
+compactionMarker when summarization fails or is not offered.
+
+Returns null when there is no droppable middle (no middle at all, or all
+pinned), leaving the caller to its own shrink retry instead of splicing a
+recap that changes nothing. The history itself is never touched: the
+returned array is a view the caller sends once.
++/
+ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
+    string delegate(const(string)) summarize = null)
+{
+    auto turns = groupIntoTurns(messages);
+
+    size_t leadingCount;
+    while (leadingCount < turns.length
+            && (turns[leadingCount][0].role == systemRole
+                || turns[leadingCount][0].role == userRole))
+        ++leadingCount;
+    if (leadingCount + keepTailTurns >= turns.length)
+        return null;
+
+    auto middle = turns[leadingCount .. $ - keepTailTurns];
+    bool[] dropFlag;
+    dropFlag.length = middle.length;
+    ScoredTurn[] droppable;
+    foreach (i, turn; middle)
+        if (!isPinned(turn))
+            droppable ~= ScoredTurn(turn, i, scoreTurn(turn));
+    if (!droppable.length)
+        return null; // nothing can leave; the caller shrinks instead
+
+    droppable.sort!"a.score > b.score || (a.score == b.score && a.order < b.order)";
+    const keepCount = droppable.length / 2;
+    ChatMessage[][] droppedTurns;
+    foreach (s; droppable[keepCount .. $])
+    {
+        dropFlag[s.order] = true;
+        droppedTurns ~= s.turn;
+    }
+
+    ChatMessage recapMsg;
+    const summary = summarize !is null ? summarize(excerptOf(droppedTurns)) : null;
+    if (summary.length) // the reference treats an empty summary as no summary
+        recapMsg = assistantChatMessage(recapPrefix ~ summary);
+    else
+        recapMsg = userChatMessage(compactionMarker);
+
+    ChatMessage[] view;
+    foreach (t; turns[0 .. leadingCount])
+        view ~= t;
+    view ~= recapMsg;
+    foreach (i, turn; middle)
+        if (!dropFlag[i])
+            view ~= turn;
+    foreach (t; turns[$ - keepTailTurns .. $])
+        view ~= t;
+    return view;
 }
 
 version (unittest)
@@ -270,5 +498,168 @@ version (unittest)
             == defaultContextWindow * bytesPerToken - responseMarginBytes);
         assert(budgetFor(100) == 0);
         assert(estimateBytes(null) == 0);
+    }
+
+    @("overflow refusals are recognised, other rejections are not")
+    unittest
+    {
+        assert(looksLikeContextOverflow(
+            "This model's maximum context length is 8192 tokens"));
+        assert(looksLikeContextOverflow("context window exceeded"));
+        assert(looksLikeContextOverflow("maximum token count is 4096"));
+        assert(looksLikeContextOverflow("token limit reached"));
+        assert(looksLikeContextOverflow("request would exceed context"));
+        assert(looksLikeContextOverflow("Request too large for shared endpoint: "
+            ~ "prompt of 1000000000 bytes exceeds the 500000000 bytes limit "
+            ~ "of 500000000 bytes"));
+        assert(!looksLikeContextOverflow("Invalid API key provided"));
+        assert(!looksLikeContextOverflow("Rate limit reached, retry later"));
+        assert(!looksLikeContextOverflow("model gpt-x not found"));
+        assert(!looksLikeContextOverflow("content policy violation"));
+    }
+
+    @("an assistant call and its tool results form one turn")
+    unittest
+    {
+        ChatMessage[] messages = [
+            systemChatMessage("sys"),
+            userChatMessage("go"),
+            callerOf("", "c1", "c2"),
+            toolChatMessage("read_file", "a", "c1"),
+            toolChatMessage("grep", "b", "c2"),
+            assistantChatMessage("done"),
+        ];
+        const turns = groupIntoTurns(messages);
+        assert(turns.length == 4);
+        assert(turns[2].length == 3); // the call and both results
+        assert(turns[3][0].getAllTextContent() == "done");
+    }
+
+    @("errors, writes, think turns and recaps score higher")
+    unittest
+    {
+        assert(scoreTurn([assistantChatMessage("plain work")]) == 0);
+        assert(scoreTurn([assistantChatMessage("hit an error")]) == 3);
+        assert(scoreTurn([assistantChatMessage("the run failed")]) == 3);
+        auto write = callerOf("", "w");
+        write.toolCalls[0].function_.name = "write_file";
+        assert(scoreTurn([write]) == 5);
+        auto think = assistantChatMessage("pondering");
+        think.name = "think";
+        assert(scoreTurn([think]) == 2);
+        assert(scoreTurn([assistantChatMessage(snapshotRecapPrefix ~ " lbl]\nsum")]) == 5);
+    }
+
+    @("user turns pin, synthetic image turns do not")
+    unittest
+    {
+        assert(isPinned([userChatMessage("do it")]));
+        assert(!isPinned([userChatMessage("[image] describe this")]));
+        assert(!isPinned([assistantChatMessage("y")]));
+        assert(!isPinned([callerOf("", "c"), toolChatMessage("read_file", "x", "c")]));
+    }
+
+    /// sys + task, four middle turns (plain, error, plain, write), then
+    /// three tail turns whose middle one groups a call with its result.
+    private ChatMessage[] condenseFixture()
+    {
+        auto write = callerOf("", "w");
+        write.toolCalls[0].function_.name = "write_file";
+        return [
+            systemChatMessage("sys"),
+            userChatMessage("task"),
+            assistantChatMessage("boring"),
+            assistantChatMessage("hit an error"),
+            assistantChatMessage("chatter"),
+            write,
+            assistantChatMessage("winding"),
+            callerOf("", "f"),
+            toolChatMessage("read_file", "fin", "f"),
+            assistantChatMessage("done"),
+        ];
+    }
+
+    @("the lowest-scoring middle drops behind a recap, history intact")
+    unittest
+    {
+        auto messages = condenseFixture();
+        string delegate(const(string)) summarize =
+            (const(string) text) => "SUMMARY:" ~ text;
+        const view = dropMiddleTurns(messages, summarize);
+        assert(view !is null);
+        assert(view.length == 9); // 2 leading + recap + 2 kept + 4 tail
+        assert(view[0].role == systemRole);
+        assert(view[1].getAllTextContent() == "task");
+        // The recap carries the model summary over the dropped excerpt.
+        assert(view[2].role == assistantRole);
+        assert(view[2].getAllTextContent().startsWith(recapPrefix));
+        assert(view[2].getAllTextContent().indexOf("SUMMARY:") >= 0);
+        assert(view[2].getAllTextContent().indexOf("[assistant] boring") >= 0);
+        assert(view[2].getAllTextContent().indexOf("[assistant] chatter") >= 0);
+        // Kept middle turns stay in chronological order behind it.
+        assert(view[3].getAllTextContent() == "hit an error");
+        assert(view[4].toolCalls[0].function_.name == "write_file");
+        // The tail rides through untouched, call grouped with its result.
+        assert(view[5].getAllTextContent() == "winding");
+        assert(view[6].toolCalls.length == 1);
+        assert(view[7].role == toolRole && view[7].getAllTextContent() == "fin");
+        assert(view[8].getAllTextContent() == "done");
+        // The session history itself never changed.
+        assert(messages.length == 10);
+        assert(messages[2].getAllTextContent() == "boring");
+    }
+
+    @("without a summarizer the recap is the static marker")
+    unittest
+    {
+        const view = dropMiddleTurns(condenseFixture());
+        assert(view !is null);
+        assert(view[2].role == userRole);
+        assert(view[2].getAllTextContent() == compactionMarker);
+    }
+
+    @("nothing to condense returns null")
+    unittest
+    {
+        ChatMessage[] thin = [systemChatMessage("sys"), userChatMessage("hi"),
+            assistantChatMessage("hello")];
+        assert(dropMiddleTurns(thin) is null);
+        // Every middle turn is a pinned user turn.
+        ChatMessage[] pinned = [systemChatMessage("sys"), userChatMessage("a"),
+            userChatMessage("b"), userChatMessage("c"),
+            assistantChatMessage("x"), assistantChatMessage("y"),
+            assistantChatMessage("z")];
+        assert(dropMiddleTurns(pinned) is null);
+    }
+
+    @("equal scores keep the earlier middle turns")
+    unittest
+    {
+        ChatMessage[] messages = [systemChatMessage("sys"), userChatMessage("task")];
+        foreach (i; 0 .. 4)
+            messages ~= assistantChatMessage(format("work %s", i));
+        foreach (i; 0 .. 3)
+            messages ~= assistantChatMessage(format("tail %s", i));
+        const view = dropMiddleTurns(messages);
+        assert(view !is null);
+        // All four score 0: the stable order keeps the first half and
+        // drops the second half behind the marker.
+        assert(view[2].role == userRole);
+        assert(view[2].getAllTextContent() == compactionMarker);
+        assert(view[3].getAllTextContent() == "work 0");
+        assert(view[4].getAllTextContent() == "work 1");
+        assert(view[5].getAllTextContent() == "tail 0");
+        assert(view.length == 8); // 2 leading + marker + 2 kept + 3 tail
+    }
+
+    @("the recap excerpt caps each message and joins with roles")
+    unittest
+    {
+        ChatMessage[][] turns = [[assistantChatMessage(big(2_500)),
+            userChatMessage("ask")]];
+        const text = excerptOf(turns);
+        assert(text.indexOf("[assistant] " ~ big(2_000)) == 0);
+        assert(text.indexOf(big(2_001)) < 0);
+        assert(text.indexOf("[user] ask") >= 0);
     }
 }

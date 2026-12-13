@@ -82,17 +82,22 @@ See the repo, do the work, report what is true. Very much indeed.
   turn stays whole. Nothing is deleted; held-back messages come back
   when there is room. `context_window` in config (default 32768 tokens)
   sets the window. A request the server refuses as too long goes out once
-  more at a quarter of the budget before the error surfaces.
+  more at a quarter of the budget before the error surfaces. A refusal
+  that reads as a context-overflow rejection condenses first instead: the
+  lowest-importance middle turns drop behind a model-written recap and
+  the smaller view is retried at the full budget, with the recap riding
+  in that request only so the session history keeps every turn.
 
 ## Not yet
 
-a2a/acp servers, audit, secret encryption, command execution in a
-sandbox, skill metaprograms and the skills installer, summarization
-when a session outgrows the window (long requests are pruned, never
-condensed), the `sse` MCP transport, and tools past read, write, edit,
-delete, list, grep, `think`, `todo`, `outline`, `use_skill` and
-`fetch_url` (`view_image`). Token counts are byte estimates, so the
-context gauge is approximate.
+a2a/acp servers, audit, command execution in a sandbox, skill
+metaprograms, proactive summaries that accumulate while a session grows
+(an overflow is condensed only when the server refuses it), the `sse`
+MCP transport, and tools past read, write, edit, delete, list, grep,
+`think`, `todo`, `outline`, `use_skill`, `fetch_url`, `view_image`,
+`snapshot` and the command tools behind `--commands` (`run_command`,
+`run_shell_command`, `run_python`). Token counts are byte estimates, so
+the context gauge is approximate.
 
 ## Build
 

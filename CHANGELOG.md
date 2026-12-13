@@ -4,6 +4,17 @@
 
 Added:
 
+- Overflow refusals condense the request (`source/context.d`,
+  `source/provider.d`, `source/app.d`): a non-2xx reply now carries up
+  to 2000 stripped characters of its body in the error, and when that
+  body reads like a context-overflow rejection the lowest-importance
+  half of the middle turns drops behind a model-written recap (the
+  static compaction marker when the summary fails) for one retry at the
+  full budget. User turns pin, the leading block and three-turn tail
+  stay, a tool call travels with its results, and the session history
+  is never rewritten -- the recap rides in that request alone. Any
+  other refusal keeps the quarter-budget retry it had.
+
 - The prompt takes a batch of session commands (`source/app.d`,
   `source/input.d`): `/add-dir` and `/add-dir-ro` validate a path argument
   (empty, not-a-directory and filesystem-root refusals match the reference

@@ -3547,4 +3547,14 @@ version (unittest)
         assert(dispatch("view_image", parseJSON(`{"image_path":"shot.png"}`),
                 ToolContext(dir)) == "error: view_image tool is not available");
     }
+
+    @("the condensable image turn matches this module's synthetic prefix")
+    unittest
+    {
+        import mbaete.context : droppableUserPrefixes;
+
+        // context.d cannot import this module (config sits between them),
+        // so the two spellings of the stash prefix are tied by this test.
+        assert(droppableUserPrefixes.canFind(imageSyntheticPrefix));
+    }
 }

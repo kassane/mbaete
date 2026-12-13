@@ -24,6 +24,9 @@ enum maxHistory = 10;
 enum maxSummaryDisplay = 1200;
 /// Character budget for the rendered prompt injection (~1500 tokens).
 enum injectionBudget = 6000;
+/// Prefix a /restore recap carries; context.d scores such turns higher
+/// because they are distilled knowledge (reference: SNAPSHOT_RECAP_PREFIX).
+enum snapshotRecapPrefix = "[snapshot:";
 /// What a /restore recap says when the summarize call had nothing to read
 /// or came back empty.
 private enum collapsedFallbackSummary = "(context collapsed by user)";
@@ -348,7 +351,7 @@ class SnapshotState
         const label = explicitLabel.length ? explicitLabel : "investigation";
         ChatMessage recap;
         recap.role = "assistant";
-        recap.content = ChatMessageContent(format("[snapshot: %s]\n%s\n"
+        recap.content = ChatMessageContent(format(snapshotRecapPrefix ~ " %s]\n%s\n"
                 ~ "(collapsed %s turns, saved ~%s tokens)",
                 label, summary, turnsCollapsed, savedNow));
         // No tool_call_id on the recap: an assistant message without

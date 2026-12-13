@@ -26,7 +26,8 @@ import mbaete.command : copyToClipboard, resolveCommands, runCommandCall,
 import mbaete.completer : completions;
 import mbaete.snapshot : SnapshotState;
 import mbaete.spinner : Spinner;
-import mbaete.context : FittedRequest, budgetFor, bytesPerToken, estimateBytes, fitRequest;
+import mbaete.context : FittedRequest, budgetFor, bytesPerToken, dropMiddleTurns,
+    estimateBytes, fitRequest, looksLikeContextOverflow;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
@@ -1186,11 +1187,36 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
 }
 
 /++
-One chat call with its sizing. A refusal (400/413/422: a prompt longer
-than the window among the reasons) is sent once more at a quarter of the
-budget, which holds back more turns and shrinks what is left. When that
-view sizes the same as the refused one there is nothing left to cut, so
-the refusal surfaces instead of being repeated.
+The overflow path of a refusal: the lowest-importance middle turns drop
+behind a model recap and the condensed view comes back ready to send.
+False when nothing condensed — no droppable middle, or the recap did not
+shrink the request — so the caller falls through to its quarter-budget
+retry. The history itself is never rewritten: the recap rides in the
+request only, keeping the snapshot generation guards honest about what
+the session actually kept.
++/
+private bool condenseOverflow(ref Provider provider, ChatMessage[] messages,
+    size_t contextBudget, const FittedRequest refused, out FittedRequest condensed)
+{
+    Provider summarizer = provider;
+    string delegate(const(string)) summarizeRecap =
+        (const(string) text) => summarizeExcerpt(summarizer, text);
+    auto kept = dropMiddleTurns(messages, summarizeRecap);
+    if (kept is null)
+        return false;
+    condensed = fitRequest(kept, contextBudget);
+    return estimateBytes(condensed.messages) < estimateBytes(refused.messages);
+}
+
+/++
+One chat call with its sizing. An overflow-shaped refusal (its carried
+body reads like a context-limit rejection) condenses first: the
+lowest-importance middle turns drop behind a model recap and the view is
+sent once more at the full budget. Every other refusal (400/413/422: a
+prompt longer than the window among the reasons) is sent once more at a
+quarter of the budget, which holds back more turns and shrinks what is
+left. When a retry view sizes the same as the refused one there is
+nothing left to cut, so the refusal surfaces instead of being repeated.
 +/
 private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     JSONValue schemas, size_t contextBudget, TurnView view)
@@ -1211,6 +1237,8 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     {
         if (!isRejectedRequest(e.status))
             throw e;
+        if (interruptRequested) // Ctrl-C raced the refusal: nothing re-sends
+            throw new Exception("interrupted");
         // An image in the prompt is the likeliest reason for a refusal:
         // take it out once and send the same view again before cutting
         // anything else. An image nobody has answered yet is replaced by
@@ -1230,6 +1258,24 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
             report(withoutImages);
             return provider.chat(withoutImages.messages, schemas);
         }
+        // An overflow-shaped refusal condenses: the lowest-importance
+        // middle turns drop behind a model recap and the condensed view
+        // goes out once more. History is never rewritten — the recap
+        // rides in the request only, so the snapshot generation guards
+        // stay honest about what the session actually kept.
+        FittedRequest condensed;
+        if (looksLikeContextOverflow(e.msg)
+                && condenseOverflow(provider, messages, contextBudget,
+                    request, condensed)
+                && !interruptRequested) // the summarize call swallows its abort
+        {
+            view.context(
+                "context window exceeded, dropped low-importance middle turns...");
+            report(condensed);
+            return provider.chat(condensed.messages, schemas);
+        }
+        if (interruptRequested) // ...and an interrupted turn must not re-send
+            throw new Exception("interrupted");
         auto smaller = fitRequest(messages, contextBudget / contextRetryDivisor);
         if (estimateBytes(smaller.messages) == estimateBytes(request.messages))
             throw e; // nothing left to cut; the refusal would repeat

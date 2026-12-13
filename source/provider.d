@@ -15,6 +15,7 @@ import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
 import mbaete.cache : CacheException, CacheHit, LLMCache;
+import mbaete.sanitize : stripControls;
 import mbaete.secrets : SecretShield;
 
 /// The socket a request is blocked on, -1 when none is in flight.
@@ -434,7 +435,7 @@ private char[] rawPost(const string url, const(char)[] body, HTTP http)
     };
     http.url = url;
     http.perform();
-    ensureSuccess(http.statusLine.code);
+    ensureSuccess(http.statusLine.code, reply);
     return reply;
 }
 
@@ -452,17 +453,33 @@ private char[] rawGet(const string url, HTTP http)
     };
     http.url = url;
     http.perform();
-    ensureSuccess(http.statusLine.code);
+    ensureSuccess(http.statusLine.code, reply);
     return reply;
 }
 
-/// Raise when the reply was not a 2xx, naming the status the way the
-/// caller's own message does.
-private void ensureSuccess(const int code)
+/// Characters of a refusal body the exception carries; overflow
+/// classification reads it, so a huge error page cannot bury the phrase
+/// that matters (reference caps per-message content the same way).
+enum refusalBodyCap = 2000;
+
+/++
+Raise when the reply was not a 2xx, naming the status the way the
+caller's own message does and carrying up to `refusalBodyCap` characters
+of the body, so a caller can tell an overflow refusal from any other
+rejection without a second request.
++/
+private void ensureSuccess(const int code, const(char)[] body = null)
 {
     if (code < 200 || code > 299)
-        throw new HTTPStatusException(code,
-            "HTTP request returned status code " ~ format("%s", code));
+    {
+        auto msg = "HTTP request returned status code " ~ format("%s", code);
+        if (body !is null && body.length)
+        {
+            const take = body.length < refusalBodyCap ? body.length : refusalBodyCap;
+            msg ~= ": " ~ stripControls(body[0 .. take].idup);
+        }
+        throw new HTTPStatusException(code, msg);
+    }
 }
 
 /// Send once, retrying transient statuses. Ctrl-C (requestAbandoned)
@@ -1061,5 +1078,31 @@ version (unittest)
         modelCatalogIds = ["seed"];
         modelCatalogStamp = MonoTime.currTime;
         assert(listModelIds(provider) == ["seed"]);
+    }
+
+    @("a refusal carries its body, clipped and stripped, for classification")
+    unittest
+    {
+        import std.array : replicate;
+
+        // The overflow classification reads this body off the message.
+        const overflow = collectException!HTTPStatusException(
+            ensureSuccess(httpPayloadTooLarge,
+                `{"error":{"message":"This model's maximum context length is 8192 tokens"}}`));
+        assert(overflow !is null && overflow.status == httpPayloadTooLarge);
+        assert(overflow.msg.indexOf("maximum context length") >= 0);
+
+        // Control characters cannot reach a terminal through the message.
+        const dirty = collectException!HTTPStatusException(
+            ensureSuccess(httpBadRequest, "bad\x1b[31mrequest\r\n"));
+        assert(dirty.msg.indexOf('\x1b') < 0 && dirty.msg.indexOf('\r') < 0);
+
+        // A body past the cap is cut to it; no body stays status-only.
+        const prefix = "HTTP request returned status code 400: ";
+        const over = collectException!HTTPStatusException(
+            ensureSuccess(httpBadRequest, "y".replicate(refusalBodyCap + 50)));
+        assert(over.msg.length == prefix.length + refusalBodyCap);
+        assert(collectException!HTTPStatusException(ensureSuccess(404)).msg
+            == "HTTP request returned status code 404");
     }
 }
