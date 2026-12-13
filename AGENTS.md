@@ -57,8 +57,18 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
   and the caller retries the smaller view once at the full budget when it
   shrank, else falls through to the quarter-budget path; request-level
   only, history never rewritten (the reference mutates it), and an
-  interrupted turn never re-sends; proactive CompactionState checkpoint
-  summaries NOT ported)
+  interrupted turn never re-sends; the recap chain's middle rung is the
+  rolling summary from `summaries.d`, offered under `summaryRecapPrefix`
+  when a live summary fails)
+- agent.py `CompactionState` -> `source/summaries.d` (`SummaryState`: every
+  10 completed turns the recent turns are summarized into a rolling
+  entry, the whole thing gated by `proactive_summaries` in config; past 5
+  entries the oldest half folds into one through the merge prompt and is
+  dropped when the fold fails, so the bound holds either way; the joined
+  text is capped at 2048 tokens' worth of characters, stands between a
+  failed live summary and the static marker in the recap chain, is
+  counted by `/status` as `checkpoints: N`, and survives `/clear` with
+  the session)
 - `config.py` (XDG_CONFIG_HOME, upstream runtime dir) -> `source/config.d`
 - `fmt.py` + `repl_ui.py` -> `source/ui.d` (wordmark reflected on its horizon, context gauge, tool call/result lines, left bar, color contract done; animated gradients and markdown rendering pending a live display and a renderer; the request spinner is in `source/spinner.d`; Tab completion landed in `source/completer.d` -- slash commands and `$skill` mentions, the dir args, the `!` commands and the `@file` prefixes still wait on their features; the line editing, ^R, recall and multi-line input it sits on are in `source/lineedit.d`, and the `$` boundary it reuses already lives in skills.d)
 - `prompt_toolkit` line editing + `repl_ui.py` interrupt rules -> `source/lineedit.d` (the raw-mode editor behind the prompt: the cursor moves over whole characters, ^A/^E/^K/^U/^W edit around it, Up and Down walk `input_history` (500 lines, runtime dir), ^J and Shift+Enter's two encodings start a new line, and ^R searches that history with a `(reverse-i-search)` marker -- the newest match takes the line, ^R again steps back, ^G or Escape puts the draft back. A key that arrives with an Escape sequence waits for the read that asks for it instead of being eaten by it. Tab hands the line to `source/completer.d` and takes back what it found. Ctrl-C abandons half-typed text; on an empty prompt with a conversation behind it the first press asks and the second one leaves)

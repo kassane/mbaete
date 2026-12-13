@@ -86,13 +86,16 @@ See the repo, do the work, report what is true. Very much indeed.
   that reads as a context-overflow rejection condenses first instead: the
   lowest-importance middle turns drop behind a model-written recap and
   the smaller view is retried at the full budget, with the recap riding
-  in that request only so the session history keeps every turn.
+  in that request only so the session history keeps every turn. Turn on
+  `proactive_summaries` in config and the session also keeps its own
+  rolling summary: every 10th completed turn folds the recent work into
+  an entry, and the joined text stands in when a later recap cannot be
+  written by a model.
 
 ## Not yet
 
 a2a/acp servers, audit, command execution in a sandbox, skill
-metaprograms, proactive summaries that accumulate while a session grows
-(an overflow is condensed only when the server refuses it), the `sse`
+metaprograms, the `sse`
 MCP transport, and tools past read, write, edit, delete, list, grep,
 `think`, `todo`, `outline`, `use_skill`, `fetch_url`, `view_image`,
 `snapshot` and the command tools behind `--commands` (`run_command`,

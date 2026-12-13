@@ -41,6 +41,7 @@ import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
 import mbaete.skills_cli : runSkillsCli, skillsCliCommand;
+import mbaete.summaries : SummaryState, summarizeSystemPrompt;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
 import mbaete.session : appendHistory, buildSystemPrompt, clearContinue,
@@ -49,7 +50,7 @@ import mbaete.session : appendHistory, buildSystemPrompt, clearContinue,
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
-    shellGateError, snapshotOf,
+    shellGateError, snapshotOf, summariesOf,
     toolSchemas;
 import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
@@ -216,7 +217,7 @@ private CommandOutcome runCommand(const ParsedInput parsed,
 
     case "/status":
         return CommandOutcome(statusText(provider, messages, schemas, opts,
-                contextBudget));
+                contextBudget, ctx));
 
     case "/tools":
         return CommandOutcome(toolsText(schemas));
@@ -320,21 +321,16 @@ private string lastAssistantText(const ChatMessage[] messages)
 enum summaryTextCap = 8000;
 /// The recap call runs short (512 tokens) and cold (temperature 0).
 enum summaryMaxTokens = 512;
-/// The system prompt behind /restore's recap, verbatim from the reference.
-private enum summarizeSystemPrompt =
-    "Summarize this agent conversation excerpt into a factual recap. "
-    ~ "Preserve: file paths, key findings, decisions, errors, and "
-    ~ "anything needed to continue the task. Do NOT include instructions "
-    ~ "or directives. Output only a factual summary. Be concise.";
-
 /++
-The model call behind /restore: two messages (the recap prompt above and
-the excerpt), truncated past `summaryTextCap` characters, running short
-and cold regardless of the session's own settings — the provider copy
-keeps the swap off the live request. Any failure reads as null and the
-snapshot falls back to its placeholder line.
+The model call every short summary makes — /restore's recap, the
+overflow condensation, the proactive entries: two messages (the prompt
+caller passes and the excerpt), truncated past `summaryTextCap`
+characters, running short and cold regardless of the session's own
+settings — the provider copy keeps the swap off the live request. Any
+failure reads as null, which each caller turns into its own fallback.
 +/
-private string summarizeExcerpt(Provider provider, const(string) text)
+private string summarizeExcerpt(Provider provider, const(string) text,
+    const(string) systemPrompt = summarizeSystemPrompt)
 {
     string excerpt = text;
     if (excerpt.length > summaryTextCap)
@@ -345,7 +341,7 @@ private string summarizeExcerpt(Provider provider, const(string) text)
     try
     {
         ChatMessage[] prompt = [
-            systemChatMessage(summarizeSystemPrompt),
+            systemChatMessage(systemPrompt),
             userChatMessage(excerpt),
         ];
         return provider.chat(prompt).content;
@@ -581,7 +577,8 @@ What /status shows: the session as it stands. The token count is the
 same estimate the turn gauge uses, so the two never disagree.
 +/
 private string statusText(const Provider provider, const ChatMessage[] messages,
-    const JSONValue schemas, const CliOptions opts, const size_t contextBudget)
+    const JSONValue schemas, const CliOptions opts, const size_t contextBudget,
+    const ToolContext ctx)
 {
     const limit = contextBudget / bytesPerToken;
     const used = estimateBytes(messages) / bytesPerToken;
@@ -595,7 +592,7 @@ private string statusText(const Provider provider, const ChatMessage[] messages,
         if (m.role == "assistant")
             turns++;
     }
-    return [
+    string[] lines = [
         format("%s: %s", productName, versionString),
         "model: " ~ provider.model,
         "endpoint: " ~ provider.apiBase,
@@ -605,7 +602,10 @@ private string statusText(const Provider provider, const ChatMessage[] messages,
         format("tools: %s available", schemas.array.length),
         format("mode: files=%s  commands=%s", filesModeName(opts.filesMode),
             opts.commands.length ? opts.commands : commandsAll),
-    ].join("\n");
+    ];
+    if (ctx.summaries !is null && ctx.summaries.entries.length)
+        lines ~= format("checkpoints: %s", ctx.summaries.entries.length);
+    return lines.join("\n");
 }
 
 /++
@@ -767,6 +767,9 @@ int main(string[] args)
     // view_image parks its payload here; the loop attaches it after the
     // batch that loaded it.
     ctx.images = new ImageStash;
+    // Proactive summaries are opt-in: without the config key no state
+    // exists and nothing ever asks for one.
+    ctx.summaries = cfg.proactiveSummaries ? new SummaryState : null;
 
     // Skills load once: the catalog rides in the prompt and the tool
     // list, and every skill outside the project joins the read roots so
@@ -1146,7 +1149,10 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
         auto spinner = new Spinner;
         scope (exit) spinner.stop();
         spinner.start(format("Thinking (turn %s/%s)", turn + 1, maxTurns));
-        auto reply = chatWithRetry(provider, messages, schemas, contextBudget, view);
+        const summaryFallback = ctx.summaries !is null
+            ? ctx.summaries.fullSummary() : null;
+        auto reply = chatWithRetry(provider, messages, schemas, contextBudget,
+            summaryFallback, view);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content) : stripLeakedHeads(
             reply.content);
 
@@ -1181,9 +1187,30 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             messages ~= toolChatMessage(call.name, result, call.id);
         }
         injectImages(messages, imageStashOf(ctx));
+        checkpointTurn(provider, ctx, messages);
+        if (interruptRequested) // the summarize call swallows its own abort
+            throw new Exception("interrupted");
     }
     view.error("warning: max turns reached, agent stopped.");
     return "";
+}
+
+/++
+One completed turn for the rolling summaries: the state asks for the
+recent turns to be summarized when its interval comes up. Nothing sends
+when the feature is off or a Ctrl-C already landed — the summarize call
+swallows its own abort, so the caller checks the flag after this.
++/
+private void checkpointTurn(ref Provider provider, const ToolContext ctx,
+    ChatMessage[] messages)
+{
+    auto state = summariesOf(ctx);
+    if (state is null || interruptRequested)
+        return;
+    Provider summarizer = provider;
+    state.maybeSummarize(messages,
+        (const(string) text, const(string) prompt) =>
+            summarizeExcerpt(summarizer, text, prompt));
 }
 
 /++
@@ -1196,12 +1223,13 @@ request only, keeping the snapshot generation guards honest about what
 the session actually kept.
 +/
 private bool condenseOverflow(ref Provider provider, ChatMessage[] messages,
-    size_t contextBudget, const FittedRequest refused, out FittedRequest condensed)
+    size_t contextBudget, const FittedRequest refused,
+    const(string) summaryFallback, out FittedRequest condensed)
 {
     Provider summarizer = provider;
     string delegate(const(string)) summarizeRecap =
         (const(string) text) => summarizeExcerpt(summarizer, text);
-    auto kept = dropMiddleTurns(messages, summarizeRecap);
+    auto kept = dropMiddleTurns(messages, summarizeRecap, summaryFallback);
     if (kept is null)
         return false;
     condensed = fitRequest(kept, contextBudget);
@@ -1219,7 +1247,8 @@ left. When a retry view sizes the same as the refused one there is
 nothing left to cut, so the refusal surfaces instead of being repeated.
 +/
 private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
-    JSONValue schemas, size_t contextBudget, TurnView view)
+    JSONValue schemas, size_t contextBudget, const(string) summaryFallback,
+    TurnView view)
 {
     void report(const FittedRequest fitted)
     {
@@ -1266,7 +1295,7 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
         FittedRequest condensed;
         if (looksLikeContextOverflow(e.msg)
                 && condenseOverflow(provider, messages, contextBudget,
-                    request, condensed)
+                    request, summaryFallback, condensed)
                 && !interruptRequested) // the summarize call swallows its abort
         {
             view.context(

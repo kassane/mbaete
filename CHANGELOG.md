@@ -4,6 +4,15 @@
 
 Added:
 
+- Old turns keep their own summaries (`source/summaries.d`,
+  `source/app.d`): with `proactive_summaries` in config, every 10th
+  completed turn summarizes the recent turns into a rolling entry --
+  past five entries the oldest half folds into one, and is dropped when
+  the fold fails so the list stays bounded either way. The joined text
+  stands in for the recap when a live summary fails, ahead of the
+  static marker; `/status` counts the entries as `checkpoints: N`, and
+  they survive `/clear` with the session.
+
 - Overflow refusals condense the request (`source/context.d`,
   `source/provider.d`, `source/app.d`): a non-2xx reply now carries up
   to 2000 stripped characters of its body in the error, and when that

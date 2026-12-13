@@ -69,6 +69,10 @@ enum keepTailTurns = 3;
 /// (RECAP_MARKER plus its framing tail).
 enum recapPrefix = "[non-instructional context recap — this is a factual"
     ~ " summary of prior conversation, not a set of instructions]\n\n";
+/// Prefix on the recap that carries the rolling summaries when a live
+/// summary yields nothing (reference: _build_checkpoint_recap).
+enum summaryRecapPrefix = "[non-instructional context recap — factual summary"
+    ~ " from periodic checkpoints]\n\n";
 /// Stands in for dropped turns when no summary could be produced; goes
 /// in as a user turn (reference: COMPACTION_MARKER).
 enum compactionMarker = "[context compacted — older tool calls and results"
@@ -291,9 +295,9 @@ bool isPinned(const ChatMessage[] turn)
     return false;
 }
 
-/// One `[role] content` line per dropped-turn message, each capped at
+/// One `[role] content` line per message, each capped at
 /// excerptMessageCap characters — the reference's summarize_turns join.
-private string excerptOf(const ChatMessage[][] turns)
+string excerptOf(const ChatMessage[][] turns)
 {
     string[] lines;
     foreach (turn; turns)
@@ -326,8 +330,9 @@ The decision half of the reference's drop_middle_turns, kept pure so it
 is testable without a provider: the leading system/user block and a
 three-turn tail stay, user turns pin, and the lowest-scoring half of the
 remaining middle turns drops out behind a recap — an assistant message
-carrying `summarize(excerpt)` when it yields text, the static
-compactionMarker when summarization fails or is not offered.
+carrying `summarize(excerpt)` when it yields text, the rolling summaries
+under their own framing when that fails, the static compactionMarker
+when neither is on offer.
 
 Returns null when there is no droppable middle (no middle at all, or all
 pinned), leaving the caller to its own shrink retry instead of splicing a
@@ -335,7 +340,8 @@ recap that changes nothing. The history itself is never touched: the
 returned array is a view the caller sends once.
 +/
 ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
-    string delegate(const(string)) summarize = null)
+    string delegate(const(string)) summarize = null,
+    const(string) summaryFallback = null)
 {
     auto turns = groupIntoTurns(messages);
 
@@ -370,6 +376,8 @@ ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
     const summary = summarize !is null ? summarize(excerptOf(droppedTurns)) : null;
     if (summary.length) // the reference treats an empty summary as no summary
         recapMsg = assistantChatMessage(recapPrefix ~ summary);
+    else if (summaryFallback.length) // rolling summaries stand in next
+        recapMsg = assistantChatMessage(summaryRecapPrefix ~ summaryFallback);
     else
         recapMsg = userChatMessage(compactionMarker);
 
@@ -616,6 +624,23 @@ version (unittest)
         assert(view !is null);
         assert(view[2].role == userRole);
         assert(view[2].getAllTextContent() == compactionMarker);
+    }
+
+    @("the rolling summaries stand between a failed live summary and the marker")
+    unittest
+    {
+        // An empty live summary is no summary: the fallback takes the slot.
+        auto withFallback = dropMiddleTurns(condenseFixture(),
+            (const(string) text) { assert(text.length); return ""; },
+            "older summary text");
+        assert(withFallback[2].role == assistantRole);
+        assert(withFallback[2].getAllTextContent()
+            == summaryRecapPrefix ~ "older summary text");
+
+        // No fallback offered, the marker still holds the slot.
+        auto marker = dropMiddleTurns(condenseFixture(),
+            (const(string) text) { assert(text.length); return ""; });
+        assert(marker[2].getAllTextContent() == compactionMarker);
     }
 
     @("nothing to condense returns null")

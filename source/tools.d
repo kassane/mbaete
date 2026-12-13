@@ -31,6 +31,7 @@ import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.outline : maxOutlineFiles, outlineTool;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
 import mbaete.snapshot : SnapshotState;
+import mbaete.summaries : SummaryState;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
 import mbaete.tracker : FileAccessTracker;
@@ -121,6 +122,8 @@ struct ToolContext
     SnapshotState snapshot;
     /// Images view_image staged for the next turn; created with every session.
     ImageStash images;
+    /// Rolling summaries of old turns; only when proactive_summaries is on.
+    SummaryState summaries;
     /// Box around the session's message array: a restore splices it in place.
     ChatMessage[]* messagesBox;
     /// Command mode: anything runs when true, only the names in
@@ -189,6 +192,12 @@ SnapshotState snapshotOf(const(ToolContext) ctx) @trusted
 ImageStash imageStashOf(const(ToolContext) ctx) @trusted
 {
     return cast(ImageStash) ctx.images;
+}
+
+/// The rolling summaries a context carries; same confinement as `snapshotOf`.
+SummaryState summariesOf(const(ToolContext) ctx) @trusted
+{
+    return cast(SummaryState) ctx.summaries;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.

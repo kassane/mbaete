@@ -69,6 +69,8 @@ struct Config
     uint contextWindow = defaultContextWindow;
     /// Full thinking-marker sanitizer on for every run.
     bool sanitizeThinking;
+    /// Keep rolling summaries of old turns; off unless the config asks.
+    bool proactiveSummaries;
     /// Skip instruction files; the --no-instructions flag wins too.
     bool noInstructions;
     /// Sampling temperature; NaN leaves the provider default in place.
@@ -157,6 +159,9 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 break;
             case "sanitize_thinking":
                 cfg.sanitizeThinking = boolValue(key, value);
+                break;
+            case "proactive_summaries":
+                cfg.proactiveSummaries = boolValue(key, value);
                 break;
             case "no_skills":
                 cfg.noSkills = boolValue(key, value);
@@ -458,7 +463,7 @@ version (unittest)
         assert(cfg.configDir == buildPath(tmp, "xdg", "mbaete"));
     }
 
-    @("config reads sanitize_thinking and temperature")
+    @("config reads sanitize_thinking, proactive_summaries and temperature")
     unittest
     {
         auto tmp = scratchDir();
@@ -471,13 +476,16 @@ version (unittest)
 
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName),
-            "sanitize_thinking = true\n" ~ "temperature = 0.2\n");
+            "sanitize_thinking = true\n" ~ "temperature = 0.2\n"
+            ~ "proactive_summaries = true\n");
         auto cfg = loadConfig(buildPath(tmp, "proj"));
         assert(cfg.sanitizeThinking);
         assert(cfg.temperature == 0.2);
+        assert(cfg.proactiveSummaries);
         // absent keys stay unset, so the provider default survives
         const bare = loadConfig(tmp);
         assert(!bare.sanitizeThinking);
+        assert(!bare.proactiveSummaries);
         assert(isNaN(bare.temperature));
     }
 
