@@ -14,12 +14,20 @@ struct ParsedInput
     bool isCommand; /// a `/...` line, or `!!`
 }
 
+/// One flag a command takes besides its argument, and what the flag does.
+struct CommandOption
+{
+    string flag; /// as it is typed, e.g. `--fav [ID]`
+    string desc; /// what toggling it does
+}
+
 /// One command the prompt runs itself.
 struct CommandInfo
 {
     string desc; /// what it does, which is all /help shows of it
     string arg; /// the usage fragment after the names, empty when it takes none
     string argType; /// what its argument completes against ("" = nothing)
+    CommandOption[] options; /// flags /help lists under the command
 }
 
 /// What a command leaves behind for the prompt to do with.
@@ -50,7 +58,8 @@ enum CommandInfo[string] inputCommands = [
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
     "/help": CommandInfo("Show this help message"),
     "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
-        "[name|-]", "model"),
+        "[name|-]", "model",
+        [CommandOption("--fav [ID]", "Toggle favorite for the current or given model")]),
     "/new": clearInfo,
     "/quit": exitInfo,
     "/reasoning": CommandInfo("Set the reasoning effort for the session (no arg = show, - = revert)",
@@ -110,6 +119,7 @@ stands between the names and the description.
 string commandHelp()
 {
     enum cmdCol = 24;
+    enum optCol = 20;
     string[] lines = ["Available commands:"];
     string[] names = inputCommands.keys;
     names.sort;
@@ -128,6 +138,8 @@ string commandHelp()
         if (info.arg.length)
             label ~= " " ~ info.arg;
         lines ~= row("  ", label, info.desc, cmdCol);
+        foreach (const opt; info.options)
+            lines ~= row("      ", opt.flag, opt.desc, optCol);
     }
     return lines.join("\n");
 }
@@ -241,5 +253,7 @@ version (unittest)
         assert(text.canFind("/exit, /quit"));
         assert(text.canFind("/remember <text>"));
         assert(text.canFind("!! <command>"));
+        assert(text.canFind("--fav [ID]"),
+            "a flag the command takes shows under it: " ~ text);
     }
 }

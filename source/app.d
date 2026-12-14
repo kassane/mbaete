@@ -37,6 +37,8 @@ import mbaete.input : CommandOutcome, ParsedInput, commandHelp,
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
+import mbaete.modelprefs : completionPool, favoriteToggleText, loadPrefs,
+    recordRecent, toggleFavorite;
 import mbaete.provider;
 import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
@@ -468,9 +470,23 @@ private CommandOutcome modelCommand(const string arg, ref Provider provider,
 {
     const said = arg.strip;
 
-    // The reference's flags, none of which this port has.
+    // --fav [id]: toggle the favorite for the given id, or the current
+    // model when none is given.
+    if (said == "--fav" || said.startsWith("--fav "))
+    {
+        const id = said == "--fav" ? provider.model : said["--fav".length .. $].strip;
+        if (!id.length)
+            return CommandOutcome("no model to favorite (usage: /model --fav [id])", true);
+        bool nowFavorite;
+        try
+            nowFavorite = toggleFavorite(provider.apiBase, id);
+        catch (Exception e)
+            return CommandOutcome(format("could not save favorites: %s", e.msg), true);
+        return CommandOutcome(favoriteToggleText(provider.apiBase, id, nowFavorite));
+    }
     if (said.startsWith("--"))
-        return CommandOutcome(format("unknown option '%s'", said.split(" ")[0]), true);
+        return CommandOutcome(format("unknown option '%s' (supported: --fav)",
+                said.split(" ")[0]), true);
 
     if (said == "-")
     {
@@ -487,7 +503,7 @@ private CommandOutcome modelCommand(const string arg, ref Provider provider,
         catch (Exception e)
             return CommandOutcome("cannot list models: " ~ e.msg, true);
         return CommandOutcome(formatModelListing(provider.apiBase, ids,
-                provider.model));
+                provider.model, loadPrefs()));
     }
 
     string[] ids;
@@ -519,6 +535,13 @@ private CommandOutcome switchModel(const string newModel, ref Provider provider,
     revert.lastModel = provider.model;
     revert.lastModelBase = provider.apiBase;
     provider.model = newModel;
+    try
+        recordRecent(provider.apiBase, newModel);
+    catch (Exception)
+    {
+        // A prefs file that cannot be rewritten must not undo a switch
+        // that already happened.
+    }
     return CommandOutcome(format("model: %s", newModel));
 }
 
@@ -918,8 +941,11 @@ int main(string[] args)
     if (interactive)
     {
         reader = LineReader(inputHistoryPath(ctx.baseDir));
+        // The /model pool leads with the favorites and recents this
+        // endpoint has, then the cached catalog; it never fetches.
         reader.completer = (const(char)[] before) => completions(before, skills,
-            () => cachedModelIds());
+            () => completionPool(loadPrefs(), provider.apiBase,
+                cachedModelIds()));
     }
     if (interactive)
     {

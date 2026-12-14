@@ -1,6 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.provider;
 
+import std.algorithm : canFind;
 import std.math : isNaN;
 import std.net.curl : CurlException, HTTPStatusException, HTTP;
 import core.time : dur, minutes, seconds, Duration, MonoTime;
@@ -15,6 +16,7 @@ import std.exception : collectException;
 import mir.ser.json : serializeJson;
 import openai;
 import mbaete.cache : CacheException, CacheHit, LLMCache;
+import mbaete.modelprefs : ModelPrefs, favoritesFor, recentsFor;
 import mbaete.sanitize : stripControls;
 import mbaete.secrets : SecretShield;
 
@@ -237,21 +239,56 @@ string[] listModelIds(const Provider provider)
 }
 
 /++
-The plain-text catalog listing /model prints with no picker to show: the
-ids the server reports, the current one marked, and how many more there
-were once the rows run past the limit.
+The plain-text catalog listing /model prints with no picker to show:
+the ids the server reports in the order the picker ranks them --
+favorites first with a star, then the current one, then recents in
+switch order, then the rest as the server listed them -- with the
+current one marked and how many more there were once the rows run past
+the limit. A prefs file that could not be parsed says so up top.
 +/
 string formatModelListing(const(string) apiBase, const(string)[] ids,
-    const(string) current)
+    const(string) current, ModelPrefs prefs)
 {
-    string[] lines = ["models from " ~ apiBase ~ ":"];
-    size_t shown = ids.length;
+    const favs = favoritesFor(prefs, apiBase);
+    const recents = recentsFor(prefs, apiBase);
+
+    // The picker's order: favorites, the current one, recents newest
+    // first, then the catalog as the server listed it.
+    string[] ranked;
+    bool[string] placed;
+    void place(const string id)
+    {
+        if (id !in placed)
+        {
+            placed[id] = true;
+            ranked ~= id;
+        }
+    }
+    foreach (const id; ids)
+        if (canFind(favs, id))
+            place(id);
+    if (canFind(ids, current))
+        place(current);
+    foreach (const id; recents)
+        if (canFind(ids, id))
+            place(id);
+    foreach (const id; ids)
+        place(id);
+
+    string[] lines;
+    if (prefs.warning.length)
+        lines ~= prefs.warning;
+    lines ~= "models from " ~ apiBase ~ ":";
+    size_t shown = ranked.length;
     if (shown > modelListLimit)
         shown = modelListLimit;
-    foreach (const id; ids[0 .. shown])
-        lines ~= "  " ~ id ~ (id == current ? " (current)" : "");
-    if (ids.length > shown)
-        lines ~= "  … " ~ format("%s", ids.length - shown) ~ " more";
+    foreach (const id; ranked[0 .. shown])
+    {
+        const mark = canFind(favs, id) ? "★" : " ";
+        lines ~= "  " ~ mark ~ " " ~ id ~ (id == current ? " (current)" : "");
+    }
+    if (ranked.length > shown)
+        lines ~= "  … " ~ format("%s", ranked.length - shown) ~ " more";
     lines ~= "switch with /model <id>";
     return lines.join("\n");
 }
@@ -1027,17 +1064,44 @@ version (unittest)
         string[] ids;
         foreach (i; 0 .. modelListLimit + 5)
             ids ~= format("m%s", i);
-        const text = formatModelListing("http://127.0.0.1:8080/v1", ids, "m3");
+        const text = formatModelListing("http://127.0.0.1:8080/v1", ids, "m3",
+            ModelPrefs.init);
         assert(text.canFind("models from http://127.0.0.1:8080/v1:"));
-        assert(text.canFind("  m3 (current)"));
-        assert(text.canFind("  m29"), "rows are printed up to the limit");
+        assert(text.canFind("    m3 (current)"));
+        assert(text.canFind("    m29"), "rows are printed up to the limit");
         assert(!text.canFind("m30"), "the rows past the limit are not printed");
         assert(text.canFind("  … 5 more"));
         assert(text.canFind("switch with /model <id>"));
 
         // A short list has neither an overflow line nor a stray marker.
-        assert(formatModelListing("http://x/v1", ["a", "b"], "")
-            == "models from http://x/v1:\n  a\n  b\nswitch with /model <id>");
+        assert(formatModelListing("http://x/v1", ["a", "b"], "",
+                ModelPrefs.init)
+            == "models from http://x/v1:\n    a\n    b\n"
+            ~ "switch with /model <id>");
+    }
+
+    @("the listing pins favorites with a star, then current, then recents")
+    unittest
+    {
+        const base = "http://p/v1";
+        ModelPrefs prefs;
+        prefs.favorites[base] = ["gamma"];
+        prefs.recents[base] = ["delta", "alpha"];
+
+        const text = formatModelListing(base,
+            ["alpha", "beta", "gamma", "delta", "epsilon"], "beta", prefs);
+        assert(text == "models from http://p/v1:\n"
+            ~ "  ★ gamma\n"
+            ~ "    beta (current)\n"
+            ~ "    delta\n"
+            ~ "    alpha\n"
+            ~ "    epsilon\n"
+            ~ "switch with /model <id>", text);
+
+        // A prefs file that could not be parsed says so above the rows.
+        prefs.warning = "ignoring malformed /tmp/models.toml: bad";
+        assert(formatModelListing(base, ["gamma"], "gamma", prefs)
+            .indexOf("ignoring malformed") == 0);
     }
 
     @("the catalog is fetched once and read from the cache after that")

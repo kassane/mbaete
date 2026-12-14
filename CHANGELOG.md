@@ -4,6 +4,18 @@
 
 Added:
 
+- `/model --fav` keeps favorites and recents (`source/modelprefs.d`,
+  `source/app.d`, `source/provider.d`, `source/input.d`): `models.toml`
+  beside the config file holds them per endpoint, `/model --fav [id]`
+  toggles one (the current model when no id is given) and says which
+  way it went, a save that fails is reported instead of claimed, and a
+  malformed file warns, is set aside as `.bad` on the next save, and is
+  otherwise left alone. The listing ranks favorites with a star first,
+  then the current model, then recents in switch order, `/help` shows
+  the flag, a switch records the recent, and Tab's `/model` pool leads
+  with the same favorites and recents before the cached catalog,
+  without a fetch.
+
 - Token counts are real cl100k (`source/tokens.d`, `data/`): the
   reference's pre-tokenizer pattern is walked by hand (contractions,
   prefixed letter runs, digit runs, punctuation with trailing newlines,
