@@ -4,6 +4,17 @@
 
 Added:
 
+- URL-backed MCP servers reach an SSE server (`source/mcp.d`): a
+  long-lived GET carries the stream down while each message goes up
+  as its own POST at the endpoint the stream announces, resolved
+  against the SSE url; the stream is pumped through curl's multi
+  interface whenever a request waits on it, so a reply that lands
+  early waits in the socket. An undeclared transport is tried as
+  streamable HTTP first with the SSE transport it deprecated behind
+  it -- the reference's order -- each attempt run through the
+  handshake, and when none answers both failures are reported
+  together.
+
 - `/model --fav` keeps favorites and recents (`source/modelprefs.d`,
   `source/app.d`, `source/provider.d`, `source/input.d`): `models.toml`
   beside the config file holds them per endpoint, `/model --fav [id]`

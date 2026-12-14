@@ -3,10 +3,11 @@ module mbaete.mcp;
 
 /++
 Client-only Model Context Protocol: JSON-RPC 2.0 over newline-delimited
-messages on a spawned server's stdin/stdout, or over POST for a
-streamable-HTTP server; tool discovery and calls routed by name. Server
-features (serving prompts/resources, inbound transports) are out of
-scope; the SSE transport is not implemented yet.
+messages on a spawned server's stdin/stdout, or over HTTP for a
+url-backed server -- POST at a streamable-HTTP endpoint, or a long-lived
+SSE stream carrying the answers down; tool discovery and calls routed by
+name. Server features (serving prompts/resources, inbound transports)
+are out of scope.
 +/
 
 import std.algorithm : canFind, max, startsWith;
@@ -21,8 +22,8 @@ import std.path : baseName, buildPath, relativePath;
 import std.process : environment, pipeProcess, Pid, Redirect;
 import std.random : uniform;
 import std.stdio : File, stderr;
-import std.string : fromStringz, indexOf, replace, split, splitLines, strip,
-    toStringz, toLower;
+import std.string : fromStringz, indexOf, lastIndexOf, replace, split,
+    splitLines, strip, toStringz, toLower;
 import core.stdc.errno : ECHILD, EINTR, errno;
 import core.sys.posix.poll : POLLIN, poll, pollfd;
 import core.sys.posix.signal : kill, SIGKILL, SIGTERM;
@@ -91,6 +92,8 @@ enum outputFileSuffix = ".txt";
 enum spillFallbackBytes = 10 * 1024;
 /// curl connect budget for HTTP transports (reference value).
 enum httpConnectSeconds = 10;
+/// Idle budget on an open HTTP stream before it is called dead (reference).
+enum httpReadSeconds = 300;
 /// One POST that carries a notification; no answer is expected.
 enum notificationTimeoutMs = 10_000;
 /// Headers the streamable-HTTP transport reads and writes.
@@ -203,7 +206,7 @@ void validateServerName(const(string) name)
 
 /++
 Parse one `[mcp_servers.<name>]` table. Either `command` (stdio) or `url`
-(HTTP, not yet supported) is required; `type`/`transport` must name a
+(HTTP) is required; `type`/`transport` must name a
 transport the reference accepts. The caller merges by name, so a later
 (project) definition replaces an earlier (global) one.
 +/
@@ -1128,6 +1131,421 @@ class McpHttpConnection : McpTransportConn
     }
 }
 
+// ---------- HTTP + SSE ----------
+
+/// Bytes the streaming GET has read but not yet parsed.
+private struct StreamSink
+{
+    char[] data;
+}
+
+private extern (C) size_t sseSinkWrite(void* ptr, size_t size, size_t nmemb,
+    void* ud) @trusted
+{
+    auto sink = cast(StreamSink*) ud;
+    const n = size * nmemb;
+    if (sink.data.length + n > maxMessageBytes)
+        return 0; // abort the transfer: the server is oversized
+    sink.data ~= (cast(const(char)*) ptr)[0 .. n];
+    return n;
+}
+
+/// One event off an SSE stream: its name, and its data lines joined.
+private struct SseEvent
+{
+    string name;
+    string data;
+}
+
+/// Where a line ends inside the buffer, and the index just past it.
+private struct LineEnd
+{
+    ptrdiff_t at;
+    size_t next;
+}
+
+/// The next line terminator, whichever of \\n, \\r\\n or \\r carries it.
+private LineEnd lineEndOf(const(char)[] text)
+{
+    foreach (i, const c; text)
+    {
+        if (c == '\n')
+            return LineEnd(cast(ptrdiff_t) i, i + 1);
+        if (c == '\r')
+            return LineEnd(cast(ptrdiff_t) i,
+                i + 1 < text.length && text[i + 1] == '\n' ? i + 2 : i + 1);
+    }
+    return LineEnd(-1, 0);
+}
+
+/++
+Incremental parser for the part of SSE this transport needs: field
+lines, comments, and a dispatch on the blank line that ends each event.
+`feed` takes one chunk and returns the events it completed; a tail that
+is not a whole line yet waits for the next chunk.
++/
+private struct SseParser
+{
+    private char[] pending;
+    private string name = "message";
+    private string[] dataLines;
+
+    SseEvent[] feed(const(char)[] chunk)
+    {
+        pending ~= chunk;
+        SseEvent[] events;
+        while (true)
+        {
+            const end = lineEndOf(pending);
+            if (end.at < 0)
+                break;
+            const line = pending[0 .. end.at];
+            pending = pending[end.next .. $];
+            if (!line.length)
+            {
+                if (dataLines.length)
+                    events ~= SseEvent(name, join(dataLines, "\n"));
+                name = "message";
+                dataLines = null;
+                continue;
+            }
+            if (line[0] == ':')
+                continue; // a comment carries nothing
+            const colon = line.indexOf(':');
+            string field, value;
+            if (colon < 0)
+            {
+                field = line.idup;
+                value = "";
+            }
+            else
+            {
+                field = line[0 .. colon].idup;
+                value = line[colon + 1 .. $].idup;
+                if (value.startsWith(" "))
+                    value = value[1 .. $];
+            }
+            if (field == "event")
+                name = value;
+            else if (field == "data")
+                dataLines ~= value;
+            // id and retry name nothing this transport acts on.
+        }
+        return events;
+    }
+}
+
+/++
+The endpoint the stream announced, resolved against the SSE url the way
+the reference joins it: an absolute URL stays, `//` keeps the scheme, a
+leading `/` takes the authority, `?` replaces the query, and anything
+else hangs off the base path.
++/
+private string resolveUrl(const(string) base, const(string) reference)
+{
+    if (!reference.length)
+        return base;
+    if (reference.startsWith("http://") || reference.startsWith("https://"))
+        return reference;
+    const scheme = base.indexOf("://");
+    if (scheme < 0)
+        return reference;
+    size_t authorityEnd = base.length;
+    foreach (i; scheme + 3 .. base.length)
+        if (base[i] == '/' || base[i] == '?')
+        {
+            authorityEnd = i;
+            break;
+        }
+    const authority = base[0 .. authorityEnd];
+    if (reference.startsWith("//"))
+        return base[0 .. scheme + 1] ~ reference;
+    if (reference.startsWith("/"))
+        return authority ~ reference;
+    if (reference.startsWith("?"))
+    {
+        const query = base.indexOf('?');
+        return (query < 0 ? base : base[0 .. query]) ~ reference;
+    }
+    const slash = base.lastIndexOf('/');
+    return (slash < cast(ptrdiff_t)(scheme + 3) ? authority ~ "/"
+            : base[0 .. slash + 1]) ~ reference;
+}
+
+/++
+One SSE server: a long-lived GET carries events down while every message
+we send goes up as its own POST at the endpoint the stream announced.
+Both run on this thread -- the GET is pumped through curl's multi
+interface whenever a request waits on it, so a reply that lands while
+nothing is asking simply waits in the socket until the next pump.
++/
+class McpSseConnection : McpTransportConn
+{
+    private string url;
+    private string postUrl;
+    private string[string] headers;
+    private string clientName;
+    private string clientVersion;
+    private McpRoot[] roots;
+    private long nextId;
+    private string agreedVersion;
+
+    private typeof(curl_multi_init()) multi;
+    private typeof(curl_easy_init()) stream;
+    private curl_slist* headerList;
+    private StreamSink sink;
+    private SseParser parser;
+    private JSONValue[] arrived;
+    private bool ended;
+    private string endReason;
+
+    /// One url, its headers and the roots the handshake carries.
+    this(const(string) url, const(string[string]) headers, const(string) clientName,
+        const(string) clientVersion, McpRoot[] roots)
+    {
+        this.url = url.idup;
+        foreach (key, value; headers)
+            this.headers[key] = value;
+        this.clientName = clientName.idup;
+        this.clientVersion = clientVersion.idup;
+        this.roots = roots;
+    }
+
+    override JSONValue request(const(string) method, JSONValue params, int timeoutMs)
+    {
+        const id = ++nextId;
+        const msg = JSONValue([
+            "jsonrpc": JSONValue("2.0"),
+            "id": JSONValue(id),
+            "method": JSONValue(method.idup),
+            "params": params,
+        ]);
+        openStream();
+        postMessage(msg, timeoutMs);
+        const deadline = MonoTime.currTime + dur!"msecs"(timeoutMs);
+        while (true)
+        {
+            pump();
+            JSONValue[] keep;
+            JSONValue found;
+            bool answered;
+            foreach (message; arrived)
+            {
+                if ("method" in message)
+                {
+                    // A server request or notification: ping and
+                    // roots/list get answers, anything else a refusal.
+                    if ("id" in message)
+                        postMessage(serverReply(message, roots), timeoutMs);
+                    continue; // answered once, never again
+                }
+                if (!answered && "id" in message && isOurId(message["id"], id))
+                {
+                    found = message;
+                    answered = true;
+                    continue;
+                }
+                keep ~= message; // some other request's reply: still owed
+            }
+            arrived = keep;
+            if (answered)
+            {
+                if (method == "initialize" && "result" in found
+                    && found["result"].type == JSONType.object
+                    && "protocolVersion" in found["result"]
+                    && found["result"]["protocolVersion"].type == JSONType.string)
+                    agreedVersion = found["result"]["protocolVersion"].str;
+                if ("error" in found)
+                    throw new McpError(found["error"]);
+                return "result" in found ? found["result"] : JSONValue(null);
+            }
+            if (ended)
+                throw new McpConnectionLost(endReason);
+            const left = deadline - MonoTime.currTime;
+            if (left <= Duration.zero)
+                throw new McpTimeout("server did not answer in time");
+            wait(left);
+        }
+    }
+
+    override void notify(const(string) method)
+    {
+        try
+            postMessage(JSONValue([
+            "jsonrpc": JSONValue("2.0"),
+            "method": JSONValue(method.idup),
+        ]), notificationTimeoutMs);
+        catch (Exception)
+        {
+            // A dropped notification never blocks the loop.
+        }
+    }
+
+    override void addRoot(const(McpRoot) root)
+    {
+        announceRoot(this, roots, root);
+    }
+
+    override void close()
+    {
+        if (multi !is null)
+        {
+            if (stream !is null)
+            {
+                curl_multi_remove_handle(multi, stream);
+                curl_easy_cleanup(stream);
+                stream = null;
+            }
+            curl_multi_cleanup(multi);
+            multi = null;
+        }
+        if (headerList !is null)
+        {
+            curl_slist_free_all(headerList);
+            headerList = null;
+        }
+        sink.data = null;
+        ended = true;
+    }
+
+    /// Put the GET on the wire and wait for the endpoint it announces.
+    private void openStream()
+    {
+        if (multi !is null)
+            return;
+        startStream();
+        const deadline = MonoTime.currTime + dur!"msecs"(handshakeTimeoutMs);
+        while (!postUrl.length)
+        {
+            pump();
+            if (ended)
+                throw new McpConnectionLost(endReason);
+            const left = deadline - MonoTime.currTime;
+            if (left <= Duration.zero)
+                throw new McpTimeout("server did not announce a message endpoint");
+            wait(left);
+        }
+    }
+
+    /// Create the handles and start the transfer; the header list has to
+    /// outlive it, so the connection owns it until close().
+    private void startStream() @trusted
+    {
+        ended = false;
+        endReason = null;
+        multi = curl_multi_init();
+        enforce(multi !is null, "curl_multi_init failed");
+        stream = curl_easy_init();
+        enforce(stream !is null, "curl_easy_init failed");
+        curl_easy_setopt(stream, CURLOPT_URL, url.toStringz);
+        curl_easy_setopt(stream, CURLOPT_WRITEFUNCTION, &sseSinkWrite);
+        curl_easy_setopt(stream, CURLOPT_WRITEDATA, &sink);
+        curl_easy_setopt(stream, CURLOPT_CONNECTTIMEOUT, cast(long)
+            httpConnectSeconds);
+        curl_easy_setopt(stream, CURLOPT_NOSIGNAL, 1L);
+        // A stream this quiet for that long is gone (reference read timeout).
+        curl_easy_setopt(stream, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(stream, CURLOPT_LOW_SPEED_TIME, cast(long)
+            httpReadSeconds);
+        headerList = curl_slist_append(headerList, "Accept: text/event-stream");
+        foreach (key, value; headers)
+            headerList = curl_slist_append(headerList,
+                format("%s: %s", key, value).toStringz);
+        curl_easy_setopt(stream, CURLOPT_HTTPHEADER, headerList);
+        curl_multi_add_handle(multi, stream);
+    }
+
+    /// Move the stream along and take in whatever it delivered.
+    private void pump() @trusted
+    {
+        if (multi is null)
+            return;
+        int running;
+        CURLMcode code;
+        do
+            code = curl_multi_perform(multi, &running);
+        while (code == CURLM_CALL_MULTI_PERFORM);
+        drain();
+        if (running == 0 && !ended)
+        {
+            int left;
+            while (auto info = curl_multi_info_read(multi, &left))
+            {
+                if (info.msg != CURLMSG_DONE)
+                    continue;
+                long status;
+                curl_easy_getinfo(stream, CURLINFO_RESPONSE_CODE, &status);
+                ended = true;
+                endReason = info.data.result == CURLE_OK
+                    ? format("SSE stream from the server closed (HTTP %s)", status)
+                    : format("SSE stream failed: %s",
+                        curl_easy_strerror(info.data.result).fromStringz);
+            }
+            if (!ended)
+            {
+                ended = true;
+                endReason = "SSE stream from the server closed";
+            }
+        }
+    }
+
+    /// Hand the bytes the GET delivered to the parser, event by event.
+    private void drain()
+    {
+        if (!sink.data.length)
+            return;
+        const events = parser.feed(sink.data);
+        sink.data = null;
+        foreach (const ev; events)
+            onEvent(ev);
+    }
+
+    private void onEvent(const SseEvent ev)
+    {
+        if (ev.name == "endpoint")
+        {
+            postUrl = resolveUrl(url, ev.data);
+            return;
+        }
+        if (ev.name != "message" || !ev.data.length)
+            return;
+        try
+        {
+            auto parsed = parseJSON(ev.data);
+            if (parsed.type == JSONType.object)
+                arrived ~= parsed;
+        }
+        catch (JSONException)
+        {
+        }
+    }
+
+    /// Sleep on the stream until it has something or the budget runs out.
+    private void wait(const Duration budget) @trusted
+    {
+        if (ended || multi is null)
+            return;
+        const ms = budget.total!"msecs";
+        if (ms <= 0)
+            return;
+        curl_multi_poll(multi, null, 0,
+            ms > int.max ? int.max : cast(int) ms, null);
+    }
+
+    private void postMessage(const(JSONValue) msg, int timeoutMs)
+    {
+        if (!postUrl.length)
+            throw new McpConnectionLost(
+                "the server never announced a message endpoint");
+        string[string] hdrs = headers;
+        if (agreedVersion.length)
+            hdrs[protocolHeaderName] = agreedVersion;
+        const resp = httpPost(postUrl, toJSON(msg), hdrs, timeoutMs);
+        if (resp.status < 200 || resp.status >= 300)
+            throw new McpException(format("HTTP %s from MCP server", resp.status));
+    }
+}
+
 // ---------- conversion ----------
 
 /// Tool name to a namespace-safe identifier (reference rules verbatim).
@@ -1900,18 +2318,10 @@ class McpClient
                     auto stdio = McpConnection.connect(cfg);
                     stdio.roots = roots;
                     conn = stdio;
-                }
-                else if (cfg.transport == McpTransport.sse)
-                {
-                    stderr.writeln(format(
-                            "mcp %s skipped: transport sse is not supported in this build",
-                            cfg.name));
-                    continue;
+                    initialize(conn);
                 }
                 else
-                    conn = new McpHttpConnection(cfg.url, cfg.headers,
-                        clientName, clientVersion, roots);
-                initialize(conn);
+                    conn = openHttp(cfg);
                 auto candidates = listTools(conn, cfg.name);
                 // Collisions drop the whole colliding server; the rest keep serving.
                 string[] collisions;
@@ -2050,6 +2460,55 @@ class McpClient
         usedNames ~= tool.namespaced;
         if (tool.nonIdempotent)
             mutatingNames ~= tool.namespaced;
+    }
+
+    /++
+    Open a url-backed server: the transports its config allows, in the
+    reference's order -- streamable HTTP first, the SSE transport it
+    deprecated behind it, unless the config pinned one -- each run all
+    the way through the handshake, because a client aimed at the wrong
+    transport only fails deep inside it. The first to answer wins; when
+    none does, the failures travel together.
+    +/
+    private McpTransportConn openHttp(const(McpServerConfig) cfg)
+    {
+        const McpTransport[] order = cfg.transport == McpTransport.sse
+            ? [McpTransport.sse] : [McpTransport.streamableHttp, McpTransport.sse];
+        Exception[] errors;
+        foreach (const transport; order)
+        {
+            McpTransportConn attempt;
+            if (transport == McpTransport.sse)
+                attempt = new McpSseConnection(cfg.url, cfg.headers, clientName,
+                    clientVersion, roots);
+            else
+                attempt = new McpHttpConnection(cfg.url, cfg.headers, clientName,
+                    clientVersion, roots);
+            try
+            {
+                initialize(attempt);
+                return attempt;
+            }
+            catch (Exception e)
+            {
+                attempt.close();
+                errors ~= e;
+            }
+        }
+        if (errors.length == 1)
+            throw errors[0];
+        string[] detail;
+        foreach (i, const transport; order)
+            detail ~= format("%s: %s", transportName(transport),
+                stripControls(errors[i].msg).replace("\n", " "));
+        throw new McpException(
+            format("no usable HTTP transport (%s)", detail.join("; ")));
+    }
+
+    /// The transport names the reference's failure detail uses.
+    private static string transportName(const McpTransport transport)
+    {
+        return transport == McpTransport.sse ? "sse" : "streamable-http";
     }
 
     private void initialize(McpTransportConn conn)
@@ -2683,5 +3142,261 @@ type = "ftp"`).table)));
         assert(sawAuth == "Bearer t");
         assert(sawSession == "sess-1");
         assert(sawProtocol == "2025-11-25");
+    }
+
+    @("SSE transport: fallback order, endpoint event, replies on the stream")
+    unittest
+    {
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+
+        auto listener = new TcpSocket();
+        listener.bind(new InternetAddress("127.0.0.1", 0));
+        listener.listen(4);
+        const port = (cast(InternetAddress) listener.localAddress).port;
+
+        string sawAuth, sawPath;
+        Socket held; // the client's long-lived GET, which replies ride
+        bool[1] stopping = [false];
+        auto worker = new Thread({
+            while (true)
+            {
+                Socket peer;
+                try
+                    peer = listener.accept();
+                catch (Exception)
+                    break;
+                if (stopping[0])
+                    break;
+                bool keepOpen;
+                scope (exit)
+                    if (!keepOpen)
+                        peer.close();
+
+                char[] raw;
+                ptrdiff_t headerEnd = -1;
+                while (headerEnd < 0)
+                {
+                    char[2048] chunk;
+                    const n = peer.receive(chunk);
+                    if (n <= 0)
+                        break;
+                    raw ~= chunk[0 .. n];
+                    headerEnd = indexOf(raw.idup, "\r\n\r\n");
+                }
+                if (headerEnd < 0)
+                    continue;
+                const head = raw[0 .. headerEnd].idup;
+                const requestLine = head.splitLines()[0];
+                size_t bodyLen;
+                foreach (const line; head.splitLines)
+                {
+                    const lower = line.toLower;
+                    if (lower.startsWith("content-length:"))
+                        bodyLen = to!size_t(strip(line[15 .. $]));
+                    else if (lower.startsWith("authorization:"))
+                        sawAuth = strip(line[14 .. $]).idup;
+                }
+                while (raw.length < headerEnd + 4 + bodyLen)
+                {
+                    char[2048] chunk;
+                    const n = peer.receive(chunk);
+                    if (n <= 0)
+                        break;
+                    raw ~= chunk[0 .. n];
+                }
+                const body = raw[headerEnd + 4 .. headerEnd + 4 + bodyLen].idup;
+
+                if (requestLine.startsWith("GET "))
+                {
+                    // The stream stays open for the rest of the session.
+                    keepOpen = true;
+                    held = peer;
+                    try
+                        peer.send(
+                            "HTTP/1.1 200 OK\r\n"
+                            ~ "Content-Type: text/event-stream\r\n\r\n"
+                            ~ "event: endpoint\r\n"
+                            ~ "data: /messages?session_id=s1\r\n\r\n");
+                    catch (Exception)
+                        break;
+                    continue;
+                }
+
+                if (held is null)
+                {
+                    // A streamable-HTTP probe against an SSE-only server:
+                    // refuse it outright so the fallback runs at once.
+                    try
+                        peer.send("HTTP/1.1 404 Not Found\r\n"
+                            ~ "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                    catch (Exception)
+                    {
+                    }
+                    continue;
+                }
+
+                sawPath = requestLine.split(" ")[1].idup;
+                JSONValue reply;
+                try
+                {
+                    auto msg = parseJSON(body);
+                    const method = "method" in msg ? msg["method"].str : "";
+                    if (method == "initialize")
+                        reply = JSONValue([
+                            "jsonrpc": JSONValue("2.0"),
+                            "id": msg["id"],
+                            "result": JSONValue([
+                                "protocolVersion": JSONValue("2025-11-25"),
+                                "capabilities": JSONValue.emptyObject,
+                                "serverInfo": JSONValue([
+                                    "name": JSONValue("fake"),
+                                    "version": JSONValue("0"),
+                                ]),
+                            ]),
+                        ]);
+                    else if (method == "tools/list")
+                        reply = JSONValue([
+                            "jsonrpc": JSONValue("2.0"),
+                            "id": msg["id"],
+                            "result": JSONValue([
+                                "tools": JSONValue([
+                                    JSONValue([
+                                        "name": JSONValue("echo"),
+                                        "description": JSONValue("Echo back"),
+                                        "inputSchema": JSONValue([
+                                            "type": JSONValue("object"),
+                                            "properties": JSONValue([
+                                                "text": JSONValue([
+                                                    "type": JSONValue("string"),
+                                                ]),
+                                            ]),
+                                        ]),
+                                    ]),
+                                ]),
+                            ]),
+                        ]);
+                    else if (method == "tools/call")
+                        reply = JSONValue([
+                            "jsonrpc": JSONValue("2.0"),
+                            "id": msg["id"],
+                            "result": JSONValue([
+                                "content": JSONValue([
+                                    JSONValue([
+                                        "type": JSONValue("text"),
+                                        "text": JSONValue("pong: "
+                                            ~ msg["params"]["arguments"]["text"].str),
+                                    ]),
+                                ]),
+                                "isError": JSONValue(false),
+                            ]),
+                        ]);
+                    else
+                        reply = JSONValue([
+                            "jsonrpc": JSONValue("2.0"),
+                            "id": msg["id"],
+                            "error": JSONValue([
+                                "code": JSONValue(methodNotFoundCode),
+                                "message": JSONValue("nope"),
+                            ]),
+                        ]);
+                    // Carriage returns on purpose: the parser takes either.
+                    held.send("event: message\r\ndata: " ~ toJSON(reply)
+                        ~ "\r\n\r\n");
+                }
+                catch (Exception)
+                {
+                }
+                try
+                    peer.send("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n"
+                        ~ "Connection: close\r\n\r\n");
+                catch (Exception)
+                {
+                }
+            }
+        });
+        worker.start();
+        bool stopped;
+        void releaseWorker()
+        {
+            stopping[0] = true;
+            try
+            {
+                auto wake = new TcpSocket();
+                wake.connect(new InternetAddress("127.0.0.1", port));
+                wake.close();
+            }
+            catch (Exception) {}
+            listener.close();
+            worker.join(true);
+        }
+        scope (exit)
+            if (!stopped)
+                releaseWorker();
+
+        const base = buildPath(tempDir(), "mbaete-sse-test");
+        mkdirRecurse(base);
+        scope (exit)
+            if (exists(base))
+                rmdirRecurse(base);
+        // No transport declared: streamable HTTP is tried first and the
+        // SSE transport it deprecated has to carry the session.
+        McpServerConfig cfg;
+        cfg.name = "s";
+        cfg.url = format("http://127.0.0.1:%s/sse", port);
+        cfg.headers["Authorization"] = "Bearer t";
+        auto client = new McpClient([cfg], "mbaete", "test", base, true, null);
+        client.connectAll();
+        scope (exit)
+            client.close();
+        assert(client.tools.length == 1, "one tool over SSE");
+        assert(client.tools[0].namespaced == "mcp__s__echo");
+        const reply = client.call("mcp__s__echo", parseJSON(`{"text":"hi"}`));
+        assert(reply.indexOf("pong: hi") >= 0, reply);
+        assert(reply.indexOf("source: mcp__s__echo") >= 0);
+
+        stopping[0] = true;
+        auto wake = new TcpSocket();
+        scope (exit)
+            wake.close();
+        wake.connect(new InternetAddress("127.0.0.1", port));
+        worker.join(true);
+        listener.close();
+        stopped = true;
+        if (held !is null)
+            held.close();
+        assert(sawAuth == "Bearer t");
+        assert(sawPath == "/messages?session_id=s1", sawPath);
+    }
+
+    @("a server no HTTP transport reaches reports both failures together")
+    unittest
+    {
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir;
+
+        // Bind and let go: the port is then free, so both attempts are
+        // refused at once instead of waiting out a handshake budget.
+        auto probe = new TcpSocket();
+        probe.bind(new InternetAddress("127.0.0.1", 0));
+        const deadPort = (cast(InternetAddress) probe.localAddress).port;
+        probe.close();
+
+        const base = buildPath(tempDir(), "mbaete-sse-dead-test");
+        mkdirRecurse(base);
+        scope (exit)
+            if (exists(base))
+                rmdirRecurse(base);
+        McpServerConfig cfg;
+        cfg.name = "d";
+        cfg.url = format("http://127.0.0.1:%s/mcp", deadPort);
+        auto client = new McpClient([cfg], "mbaete", "test", base, true, null);
+
+        string message;
+        try
+            client.openHttp(cfg);
+        catch (McpException e)
+            message = e.msg;
+        assert(message.indexOf("no usable HTTP transport (streamable-http: ") == 0,
+            message);
+        assert(message.indexOf("; sse: ") > 0, message);
     }
 }
