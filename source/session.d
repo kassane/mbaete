@@ -362,9 +362,9 @@ private string renderInstructions(const(InstructionSource[]) sources)
 Read every applicable instruction file and render them as one block.
 
 The reference weighs the rendered block against a token budget derived
-from the model window, but treats that weighing as advisory whenever the
-estimate is the byte fallback; the fallback is the only estimator here,
-so a complete set always loads and the read caps are the only gate. A
+from the model window and binds only when its estimator is exact; the
+counts are exact now, but the budget waits on its own port, so a
+complete set always loads and the read caps are the only gate. A
 file over a cap stops the run; a file that cannot be read at all is
 reported and treated as absent, like a file that is not there.
 +/

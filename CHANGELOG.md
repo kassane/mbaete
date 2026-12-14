@@ -4,6 +4,18 @@
 
 Added:
 
+- Token counts are real cl100k (`source/tokens.d`, `data/`): the
+  reference's pre-tokenizer pattern is walked by hand (contractions,
+  prefixed letter runs, digit runs, punctuation with trailing newlines,
+  whitespace) and byte-pair merges run in rank order through a
+  min-heap, with the vocabulary compiled in from
+  `data/cl100k_base.tiktoken`, so `countTokens` is exact and
+  `encoderIsFallback` is false. `truncateToTokens` cuts on a token
+  boundary and decodes the cut with U+FFFD where it lands inside a
+  character, line previews clip through the new `truncateBytes`, and an
+  over-budget tool result now keeps 40 counted tokens instead of 160
+  bytes.
+
 - Old turns keep their own summaries (`source/summaries.d`,
   `source/app.d`): with `proactive_summaries` in config, every 10th
   completed turn summarizes the recent turns into a rolling entry --

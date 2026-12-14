@@ -15,9 +15,9 @@ Budget for one request. History is never rewritten: fitRequest returns a
 view of it, so HISTORY.md and continue.md keep the whole session even
 when a request must go out smaller.
 
-Counts are bytes, like tokens.d, so token thresholds from the reference
-are scaled by bytesPerToken and the estimate runs `estimateSafetyPercent`
-over on purpose: a byte count reads light on code and JSON.
+Counts are bytes, not tokens: thresholds from the reference are scaled
+by bytesPerToken and the estimate runs `estimateSafetyPercent`
+over on purpose, and a byte count reads light on code and JSON.
 
 Over budget costs, in order:
   1. tool results from earlier turns shrink (the current turn keeps its
@@ -32,7 +32,8 @@ out over budget.
 
 /// Model window in tokens when config says nothing.
 enum defaultContextWindow = 32_768;
-/// Token budgets become byte budgets with it; countTokens() measures bytes.
+/// Reference token thresholds become byte budgets with it; the
+/// per-request estimate stays byte-based even though countTokens counts.
 enum bytesPerToken = 4;
 /// Room left for the reply (reference: 2000 tokens).
 enum responseMarginBytes = 2_000 * bytesPerToken;
@@ -42,8 +43,9 @@ enum estimateSafetyPercent = 120;
 enum messageOverheadBytes = 4 * bytesPerToken;
 /// Older tool results past this shrink (reference: prune 200 to 40 tokens).
 enum toolResultPruneBytes = 200 * bytesPerToken;
-/// What a shrunk tool result keeps, before the notice line.
-enum toolResultKeepBytes = 40 * bytesPerToken;
+/// What a shrunk tool result keeps, before the notice line
+/// (reference: 40 tokens, now counted for real).
+enum toolResultKeepTokens = 40;
 
 private enum percentBase = 100;
 private enum systemRole = "system";
@@ -199,9 +201,9 @@ private size_t shrinkResult(ref ChatMessage[] view, size_t index)
     const text = view[index].getAllTextContent();
     if (text.length <= toolResultPruneBytes)
         return 0;
-    const kept = truncateToTokens(text, toolResultKeepBytes);
+    const kept = truncateToTokens(text, toolResultKeepTokens);
     view[index] = toolChatMessage(view[index].name,
-        kept ~ format(truncationNotice, text.length - kept.length, toolResultKeepBytes),
+        kept ~ format(truncationNotice, text.length - kept.length, kept.length),
         view[index].toolCallId);
     return 1;
 }
@@ -461,7 +463,7 @@ version (unittest)
             userChatMessage("third"),
             assistantChatMessage("done"),
         ];
-        const fitted = fitRequest(messages, 500);
+        const fitted = fitRequest(messages, 650);
         assert(fitted.prunedResults > 0); // shrunk before dropping
         assert(fitted.droppedMessages > 0); // the middle turn left
         assert(fitted.fits);

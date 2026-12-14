@@ -99,8 +99,8 @@ metaprograms, the `sse`
 MCP transport, and tools past read, write, edit, delete, list, grep,
 `think`, `todo`, `outline`, `use_skill`, `fetch_url`, `view_image`,
 `snapshot` and the command tools behind `--commands` (`run_command`,
-`run_shell_command`, `run_python`). Token counts are byte estimates, so
-the context gauge is approximate.
+`run_shell_command`, `run_python`). The context gauge sizes requests
+from bytes, so it stays approximate.
 
 ## Build
 

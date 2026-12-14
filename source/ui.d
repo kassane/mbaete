@@ -9,7 +9,7 @@ import std.stdio : File;
 import std.string : indexOf, splitLines, strip;
 
 import mbaete.sanitize : stripControls;
-import mbaete.tokens : truncateToTokens;
+import mbaete.tokens : truncateBytes;
 
 version (Posix) import core.sys.posix.unistd : isatty;
 
@@ -344,7 +344,7 @@ private string firstLine(const(string) text)
 /// Text capped at limit bytes plus an ellipsis, never mid-codepoint.
 private string clip(const(string) text, const size_t limit)
 {
-    return text.length <= limit ? text : truncateToTokens(text, limit) ~ "...";
+    return text.length <= limit ? text : truncateBytes(text, limit) ~ "...";
 }
 
 /// Dim, bold or plain: styling only ever wraps whole runs.

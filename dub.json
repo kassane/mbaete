@@ -5,6 +5,9 @@
 	"license": "Apache-2.0",
 	"targetPath": "build",
 	"targetType": "executable",
+	"stringImportPaths": [
+		"data"
+	],
 	"authors": [
 		"kassane"
 	],
