@@ -4,6 +4,17 @@
 
 Added:
 
+- The final answer is source-highlighted the way the reference
+  prints it (`source/markdown.d`, `source/ui.d`): model text runs
+  through the reference's markdown lexer and dark ANSI theme behind
+  the left bar, so headings, fences, quotes, lists and links carry
+  color while the words stay plain, wrapped at the window's width
+  minus the bar. The rules, the style of every group and the word
+  wrap are the reference's -- one escape per token, plain runs bare
+  -- so a piped oracle and this port agree byte for byte; a fence
+  with a known language still renders as one color instead of the
+  nested language's tokens.
+
 - The wordmark's gradient animates (`source/ui.d`): twelve frames
   sweep the red-to-gold ramp along the wordmark and its reflection
   in place, one every 16ms, settling on the banner that stays. The

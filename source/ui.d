@@ -1,6 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.ui;
 
+import core.sys.posix.sys.ioctl : TIOCGWINSZ, ioctl, winsize;
 import core.thread : Thread;
 import core.time : Duration, msecs;
 import std.array : join, replicate;
@@ -10,6 +11,7 @@ import std.process : environment;
 import std.stdio : File;
 import std.string : indexOf, splitLines, strip, toLower;
 
+import mbaete.markdown : highlightMarkdown;
 import mbaete.sanitize : stripControls;
 import mbaete.tokens : truncateBytes;
 
@@ -53,6 +55,12 @@ enum toolCallMark = "▶";
 enum toolOkMark = "✓";
 /// Bar in front of every line of model text.
 enum answerBar = "│";
+/// Cells the answer's bar row takes: two spaces, the bar, a space.
+enum size_t answerBarCells = 4;
+/// Narrowest an answer may wrap, whatever the window says.
+enum size_t minAnswerWidth = 20;
+/// Columns assumed when the terminal will not say.
+enum size_t fallbackColumns = 80;
 /// Cells across the context gauge.
 enum gaugeCells = 24;
 /// Filled cell of the context gauge.
@@ -273,11 +281,46 @@ string promptEcho(const(string) text, const bool color)
 /// Model text behind a left bar, one bar per line.
 string answerBlock(const(string) text, const bool color)
 {
+    return barBlock(stripControls(text), color);
+}
+
+/// The same, laid out by the reference's markdown highlighter at the
+/// window's width; color carries the styling through.
+string answerBlock(const(string) text, const bool color, File stream)
+{
+    return barBlock(highlightMarkdown(text, color, answerWidth(stream)), color);
+}
+
+/// Lines already stripped or colored behind the left bar: stripping
+/// here would eat the escapes a highlight just wrote.
+private string barBlock(const(string) text, const bool color)
+{
     const bar = "  " ~ paint(ansiDim ~ ansiCyan, answerBar, color);
     string[] rows;
-    foreach (const line; stripControls(text).splitLines)
+    foreach (const line; text.splitLines)
         rows ~= line.length ? bar ~ " " ~ line : bar;
     return rows.join("\n");
+}
+
+/// Columns the answer wraps at: the window minus the bar, held to
+/// the floor when the terminal is narrow or will not say.
+private size_t answerWidth(File stream)
+{
+    const cols = streamWidth(stream);
+    const span = cols ? cols : fallbackColumns;
+    const usable = span > answerBarCells ? span - answerBarCells : 0;
+    return usable > minAnswerWidth ? usable : minAnswerWidth;
+}
+
+/// libc's TIOCGWINSZ on the stream's descriptor: the pointer is
+/// handed to the kernel for the call and comes straight back, which
+/// is what the safety rules cannot see through a variadic prototype.
+private ushort streamWidth(File stream) @trusted
+{
+    winsize size;
+    if (ioctl(stream.fileno, TIOCGWINSZ, &size) == 0)
+        return size.ws_col;
+    return 0;
 }
 
 /// A tool call about to run: mark and name, arguments clipped below.
@@ -523,6 +566,15 @@ version (unittest)
         assert(answerBlock("a\nb", false) == "  │ a\n  │ b");
         assert(answerBlock("a", true).canFind("\033[36m"));
         assert(answerBlock("a\n\nb", false).splitLines.length == 3);
+    }
+
+    @("the answer wraps at the window and carries the highlighter's color")
+    unittest
+    {
+        auto tmp = File.tmpfile();
+        const shown = answerBlock("# head\n", true, tmp);
+        assert(shown.canFind("\033[1m# head\033[0m") && shown.canFind(answerBar));
+        assert(answerBlock("# head\n", false, tmp) == answerBlock("# head\n", false));
     }
 
     @("tool lines carry marks, elapsed time and a clipped preview")

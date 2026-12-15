@@ -1084,7 +1084,7 @@ int main(string[] args)
                     colorFor(stdout)));
             if (answer.length)
             {
-                stdout.writeln(answerBlock(answer, colorFor(stdout)));
+                stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
                 appendHistory(ctx.baseDir, question, answer);
             }
             else

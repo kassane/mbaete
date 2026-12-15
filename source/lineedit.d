@@ -26,7 +26,7 @@ import std.stdio : File;
 import mbaete.completer : Completion, commonPrefix;
 import mbaete.config : runtimeDirName;
 import mbaete.sanitize : stripControls, stripEscapes;
-import mbaete.ui : hintLine;
+import mbaete.ui : fallbackColumns, hintLine;
 
 import core.stdc.errno : EINTR, errno;
 import core.sys.posix.poll : POLLIN, nfds_t, poll, pollfd;
@@ -41,8 +41,6 @@ enum inputHistoryFileName = "input_history";
 /// Lines the history keeps; the oldest go first.
 enum uint maxInputHistoryLines = 500;
 
-/// Columns assumed when the terminal will not say.
-private enum size_t fallbackColumns = 80;
 /// Milliseconds a lone Escape has to prove a sequence follows it.
 private enum int escapeTimeoutMs = 50;
 /// Reads used to gather one Escape sequence: the first waits for the
