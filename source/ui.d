@@ -1,12 +1,14 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.ui;
 
-import core.time : Duration;
+import core.thread : Thread;
+import core.time : Duration, msecs;
 import std.array : join, replicate;
 import std.format : format;
+import std.math : fmod;
 import std.process : environment;
 import std.stdio : File;
-import std.string : indexOf, splitLines, strip;
+import std.string : indexOf, splitLines, strip, toLower;
 
 import mbaete.sanitize : stripControls;
 import mbaete.tokens : truncateBytes;
@@ -16,8 +18,10 @@ version (Posix) import core.sys.posix.unistd : isatty;
 /++
 Presentation layer: what a run prints around the answer. Formatters
 return text and never write, so every layout is unit-tested; only the
-tty probes touch the process. Color follows the usual contract, off
-unless the stream is a terminal, NO_COLOR is unset and TERM is not
+tty probes touch the process, and the wordmark's gradient is the one
+exception -- it redraws itself in place, like the spinner. Color
+follows the usual contract, off unless the stream is a terminal,
+NO_COLOR is unset and TERM is not
 dumb (no-color.org). Symbols stay in the output either way, so a
 captured log of a colored session still reads.
 
@@ -31,6 +35,10 @@ renderer.
 enum noColorEnv = "NO_COLOR";
 /// Env var naming the terminal type.
 enum termEnv = "TERM";
+/// Env var that turns the decorative animations off when it names one.
+enum animationsEnv = "MBAETE_ANIMATIONS";
+/// Words in the animations env var that mean off.
+private enum string[] animationsOff = ["0", "off", "no", "false"];
 /// Terminal type that means no styling at all.
 enum dumbTerm = "dumb";
 /// Prompt marker before user input.
@@ -79,6 +87,10 @@ private enum ansiYellow = "\033[33m";
 private enum ansiRed = "\033[31m";
 private enum ansiMagenta = "\033[35m";
 private enum ansiCyan = "\033[36m";
+/// Cursor up by the banner's lines, to rewrite them in place.
+private enum bannerUpFormat = "\033[%sA";
+/// Erase from the cursor to the end of the screen.
+private enum eraseBelow = "\033[J";
 
 /// One end of the wordmark's color ramp.
 private struct Rgb
@@ -99,6 +111,15 @@ private static immutable string[] logo = [
     "█   █ ████  █   █ █████   █   █████"
 ];
 
+/// Frames the wordmark's gradient flows through before it settles.
+enum bannerFrames = 12;
+/// Gradient cycles those frames cover, shifting the ramp sideways.
+enum bannerCycles = 1.5;
+/// Milliseconds each frame holds before the next one lands.
+enum bannerFrameMillis = 16;
+/// Lines the banner spans: the wordmark, its horizon, its reflection.
+enum bannerLineCount = logo.length + 1 + reflectionShades.length;
+
 /// True when the stream is a terminal.
 bool isTerminal(File stream)
 {
@@ -118,24 +139,68 @@ bool colorFor(File stream)
     return isTerminal(stream);
 }
 
+/// Whether the decorative animations may play: the env var is unset
+/// or truthy, read live so a change takes effect immediately. The
+/// caller has already checked that the stream wants color.
+bool animationsEnabled()
+{
+    const setting = strip(environment.get(animationsEnv, "1")).toLower;
+    foreach (const off; animationsOff)
+        if (setting == off)
+            return false;
+    return true;
+}
+
 /// The wordmark standing on its horizon, ramped across its width, with
 /// the reflection that thins as it leaves that surface. The horizon is
-/// dim: the art carries the color, the line holds it.
-string banner(const bool color)
+/// dim: the art carries the color, the line holds it. `phase` slides
+/// the ramp along the wordmark; zero settles it where it stands.
+string banner(const bool color, const double phase = 0)
 {
     const horizon = paint(ansiDim, "\u2500".replicate(logoWidth), color);
     string[] rows;
     foreach (const row; logo)
-        rows ~= rampRow(row, color);
+        rows ~= rampRow(row, color, phase);
     rows ~= horizon;
     foreach (const k; 0 .. reflectionShades.length)
-        rows ~= reflectionRow(logo[$ - 1 - k], reflectionShades[k], color);
+        rows ~= reflectionRow(logo[$ - 1 - k], reflectionShades[k], color, phase);
     return rows.join("\n");
+}
+
+/// One frame of the wordmark's gradient: `frame` counts up to
+/// `bannerFrames`, and the last frame is the settled banner the loop
+/// leaves on screen.
+string bannerFrame(const bool color, const size_t frame)
+{
+    if (frame + 1 >= bannerFrames)
+        return banner(color);
+    immutable phase = (1.0 - cast(double) frame / (bannerFrames - 1)) * bannerCycles;
+    return banner(color, phase);
+}
+
+/// Play the wordmark's gradient in place, one frame every
+/// `bannerFrameMillis`, then leave the settled banner standing. The
+/// caller has already found a terminal; without color, or with the
+/// animations off, it writes the settled banner once.
+void animateBanner(File stream, const bool color)
+{
+    if (!color || !animationsEnabled())
+    {
+        stream.writeln(banner(color));
+        return;
+    }
+    stream.writeln(bannerFrame(color, 0));
+    const up = format(bannerUpFormat, bannerLineCount);
+    foreach (frame; 1 .. bannerFrames)
+    {
+        Thread.sleep(bannerFrameMillis.msecs);
+        stream.write(up, eraseBelow, bannerFrame(color, frame), "\n");
+    }
 }
 
 /// One row of the wordmark: each block carries its column's color, the
 /// gaps stay blank.
-private string rampRow(const(string) row, const bool color)
+private string rampRow(const(string) row, const bool color, const double phase = 0)
 {
     if (!color)
         return row;
@@ -149,7 +214,7 @@ private string rampRow(const(string) row, const bool color)
         }
         else
         {
-            const c = ramp(col);
+            const c = ramp(col, phase);
             line ~= format("\033[38;2;%s;%s;%sm%s%s", c.r, c.g, c.b, ch, ansiReset);
         }
         col++;
@@ -159,7 +224,8 @@ private string rampRow(const(string) row, const bool color)
 
 /// One row of the reflection: the mirrored blocks in a density that
 /// thins with distance from the horizon, dimmed against the wordmark.
-private string reflectionRow(const(string) src, const(string) shade, const bool color)
+private string reflectionRow(const(string) src, const(string) shade, const bool color,
+    const double phase = 0)
 {
     string line;
     size_t col;
@@ -175,7 +241,7 @@ private string reflectionRow(const(string) src, const(string) shade, const bool 
         }
         else
         {
-            const c = ramp(col);
+            const c = ramp(col, phase);
             line ~= format("\033[2;38;2;%s;%s;%sm%s%s", c.r, c.g, c.b, shade, ansiReset);
         }
         col++;
@@ -353,11 +419,19 @@ private string paint(const(string) code, const(string) text, const bool color)
     return color && text.length ? code ~ text ~ ansiReset : text;
 }
 
-/// Ramp position for one column of the wordmark.
-private Rgb ramp(const size_t col)
+/// Ramp position for one column of the wordmark, slid along it by
+/// `phase` cycles and folded back at the far end, so the ramp's two
+/// colors never meet in a hard seam.
+private Rgb ramp(const size_t col, const double phase = 0)
 {
     const span = logoWidth > 1 ? logoWidth - 1 : 1;
-    const t = cast(double)(col < span ? col : span) / span;
+    auto t = cast(double)(col < span ? col : span) / span;
+    if (phase != 0)
+    {
+        t = fmod(t + phase, 2.0);
+        if (t > 1.0)
+            t = 2.0 - t;
+    }
     return Rgb(cast(ubyte)(rampFrom.r + (rampTo.r - rampFrom.r) * t),
         cast(ubyte)(rampFrom.g + (rampTo.g - rampFrom.g) * t),
         cast(ubyte)(rampFrom.b + (rampTo.b - rampFrom.b) * t));
@@ -387,6 +461,52 @@ version (unittest)
         assert(ramped.canFind("\033[0m"));
         // the reflection is dimmed against the wordmark
         assert(ramped.canFind("\033[2;38;2;"));
+    }
+
+    @("gradient frames sweep the ramp, then settle on the banner itself")
+    unittest
+    {
+        const settled = banner(true);
+        assert(bannerFrame(true, 0) != settled);
+        assert(bannerFrame(true, bannerFrames - 1) == settled);
+        assert(bannerFrame(true, bannerFrames) == settled);
+        // every frame spans the lines the in-place rewrite will cross
+        foreach (frame; 0 .. bannerFrames)
+            assert(bannerFrame(true, frame).splitLines.length == bannerLineCount);
+        // the sweep carries the first block of the wordmark along with it
+        const first = (const string text)
+        {
+            const start = text.indexOf("\033[38;2;");
+            assert(start >= 0);
+            return text[start .. text.indexOf('m', start)];
+        };
+        assert(first(bannerFrame(true, 0)) != first(bannerFrame(true, bannerFrames / 2)));
+        // without color there is nothing to sweep: every frame is the banner
+        foreach (frame; 0 .. bannerFrames)
+            assert(bannerFrame(false, frame) == banner(false));
+    }
+
+    @("the animations env var gates the decoration")
+    unittest
+    {
+        const saved = environment.get(animationsEnv);
+        scope (exit)
+        {
+            if (saved.length)
+                environment[animationsEnv] = saved;
+            else
+                environment.remove(animationsEnv);
+        }
+        environment.remove(animationsEnv);
+        assert(animationsEnabled()); // unset: on
+        environment[animationsEnv] = "0";
+        assert(!animationsEnabled());
+        environment[animationsEnv] = "OFF";
+        assert(!animationsEnabled());
+        environment[animationsEnv] = "yes";
+        assert(animationsEnabled());
+        environment[animationsEnv] = "  ";
+        assert(animationsEnabled()); // blank is not one of the off words
     }
 
     @("a stream that is not a terminal gets no color")

@@ -4,6 +4,13 @@
 
 Added:
 
+- The wordmark's gradient animates (`source/ui.d`): twelve frames
+  sweep the red-to-gold ramp along the wordmark and its reflection
+  in place, one every 16ms, settling on the banner that stays. The
+  last frame is the static banner byte for byte, so a non-terminal,
+  a NO_COLOR run or `MBAETE_ANIMATIONS=0` writes it once with no
+  escapes at all.
+
 - URL-backed MCP servers reach an SSE server (`source/mcp.d`): a
   long-lived GET carries the stream down while each message goes up
   as its own POST at the endpoint the stream announces, resolved

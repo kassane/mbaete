@@ -54,7 +54,7 @@ import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
     shellGateError, snapshotOf, summariesOf,
     toolSchemas;
-import mbaete.ui : TurnView, answerBlock, banner, colorFor, errorBlock,
+import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
     promptEcho, quitHintText, turnRule;
 
@@ -919,7 +919,7 @@ int main(string[] args)
     File chrome = isTerminal(stdout) ? stdout : stderr;
     if (isTerminal(chrome))
     {
-        chrome.writeln(banner(colorFor(chrome)));
+        animateBanner(chrome, colorFor(chrome));
         chrome.writeln(header(provider.model, contextBudget / bytesPerToken,
                 colorFor(chrome)));
     }
