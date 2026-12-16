@@ -54,7 +54,8 @@ import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
     shellGateError, snapshotOf, summariesOf,
     toolSchemas;
-import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor, errorBlock,
+import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor,
+    colorPolicy, consoleWrites, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
     promptEcho, quitHintText, turnRule;
 
@@ -705,6 +706,7 @@ int main(string[] args)
         stderr.writeln("run 'mbaete --help' for usage");
         return 1;
     }
+    colorPolicy(opts.color, opts.noColor);
     if (opts.versionRequested)
     {
         writeln(productName ~ " " ~ versionString);
@@ -917,7 +919,7 @@ int main(string[] args)
     // stdout when that is a terminal, otherwise stderr. The session
     // transcript is stdout either way.
     File chrome = isTerminal(stdout) ? stdout : stderr;
-    if (isTerminal(chrome))
+    if (consoleWrites(chrome))
     {
         animateBanner(chrome, colorFor(chrome));
         chrome.writeln(header(provider.model, contextBudget / bytesPerToken,

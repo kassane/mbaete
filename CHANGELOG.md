@@ -4,6 +4,17 @@
 
 Added:
 
+- `--color` and `--no-color` join the color contract (`source/cli.d`,
+  `source/ui.d`, `source/spinner.d`, `source/app.d`): forcing opens
+  ANSI on stderr even into a pipe, beating NO_COLOR the way the
+  reference's console does while a dumb terminal still wins, and
+  disabling silences every stream. A forced pipe also opens the
+  spinner and the banner the way the reference's terminal check does:
+  spinner frames keep redrawing, the banner writes once, static,
+  because animations still need a real terminal. The pair refuses
+  itself with the reference's wording, naming whichever flag came
+  second first.
+
 - The final answer is source-highlighted the way the reference
   prints it (`source/markdown.d`, `source/ui.d`): model text runs
   through the reference's markdown lexer and dark ANSI theme behind

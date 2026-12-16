@@ -71,6 +71,10 @@ struct CliOptions
     string commands = commandsAll;
     /// Report the version and exit.
     bool versionRequested;
+    /// Force ANSI color on stderr even when it is not a TTY.
+    bool color;
+    /// Disable ANSI color on every stream, whatever the terminal says.
+    bool noColor;
     FilesMode filesMode = FilesMode.sandbox;
     string[] addDirs;
     string[] addDirRo;
@@ -93,6 +97,9 @@ CliOptions parseCli(string[] args)
         getopt(rest,
             "h|help", "show this help message and exit", &opts.helpRequested,
             "v|version", "show the version and exit", &opts.versionRequested,
+            "color", "force ANSI color on stderr even when it is not a TTY",
+            &opts.color,
+            "no-color", "disable ANSI color on every stream", &opts.noColor,
             "model", "model identifier (overrides env and config)", &opts.model,
             "base-url", "server base URL (overrides config)", &opts.baseUrl,
             "api-key", "API key for the provider (overrides env and config)",
@@ -140,6 +147,22 @@ CliOptions parseCli(string[] args)
     catch (ConvException e)
         throw new CliError(e.msg);
 
+    // argparse refuses the pair and names the flag that came second first.
+    if (opts.color && opts.noColor)
+    {
+        size_t colorAt = size_t.max, noColorAt = size_t.max;
+        foreach (i, arg; args[1 .. $])
+        {
+            if (arg == "--color" && colorAt == size_t.max)
+                colorAt = i;
+            else if (arg == "--no-color" && noColorAt == size_t.max)
+                noColorAt = i;
+        }
+        const later = colorAt < noColorAt ? "--no-color" : "--color";
+        const earlier = colorAt < noColorAt ? "--color" : "--no-color";
+        throw new CliError(format("argument %s: not allowed with argument %s",
+            later, earlier));
+    }
     if (opts.commands == commandsAsk)
         throw new CliError("--commands ask is not supported; use all, none, "
             ~ "or a comma-separated whitelist");
@@ -238,6 +261,10 @@ Filesystem:
   --add-dir-ro DIR        grant read-only access to an extra directory
                           (repeatable)
 
+Output and setup:
+  --color                 Force ANSI color even when stderr is not a TTY.
+  --no-color              Disable ANSI color even when stderr is a TTY.
+
 Management commands:
   mbaete skills add [--global] <name-or-URL>   install skills from a git URL or the library
   mbaete skills delete [--global] <name>       remove an installed skill
@@ -322,6 +349,32 @@ version (unittest)
         }
         catch (CliError)
         {
+        }
+    }
+
+    @("the color flags parse and refuse each other")
+    unittest
+    {
+        assert(parseCli(["mbaete", "--color"]).color);
+        assert(!parseCli(["mbaete", "--color"]).noColor);
+        assert(parseCli(["mbaete", "--no-color"]).noColor);
+        assert(!parseCli(["mbaete"]).color && !parseCli(["mbaete"]).noColor);
+        assert(helpText.canFind("--color") && helpText.canFind("--no-color"));
+        foreach (args; [["mbaete", "--color", "--no-color"],
+                ["mbaete", "--no-color", "--color"]])
+        {
+            try
+            {
+                cast(void) parseCli(args);
+                assert(false, "expected CliError for " ~ args[1]);
+            }
+            catch (const CliError e)
+            {
+                const later = args[1] == "--color" ? "--no-color" : "--color";
+                const earlier = args[1] == "--color" ? "--color" : "--no-color";
+                assert(e.msg == format(
+                    "argument %s: not allowed with argument %s", later, earlier));
+            }
         }
     }
 

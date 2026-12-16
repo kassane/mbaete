@@ -10,7 +10,7 @@ import std.stdio : stderr;
 import std.string : indexOf, strip;
 import core.thread : Thread;
 
-import mbaete.ui : colorFor, isTerminal;
+import mbaete.ui : colorFor, consoleWrites;
 
 /// Redraws per second, so a frame steps well inside one tick.
 enum spinnerRefreshHz = 16;
@@ -93,8 +93,9 @@ string spinnerText(const double seconds, const string label, const bool color)
 /++
 The phase-cycling spinner shown on stderr while a request waits.
 
-`start` animates only when stderr is a terminal; everywhere else it is a
-silent no-op, so a piped run never gets a redraw line. `stop` is safe on
+`start` animates only when the console writes to stderr: a terminal,
+or --color forcing it into a pipe. Everywhere else it is a silent
+no-op, so a piped run never gets a redraw line. `stop` is safe on
 a spinner that never started: a turn that threw mid-request clears
 whatever is on screen and takes nothing else down with it.
 ++/
@@ -109,7 +110,7 @@ final class Spinner
     /// Begin animating `label` on stderr.
     void start(const string label)
     {
-        if (!isTerminal(stderr))
+        if (!consoleWrites(stderr))
             return;
         this.label = label;
         this.color = colorFor(stderr);

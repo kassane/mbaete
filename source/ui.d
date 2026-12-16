@@ -8,7 +8,7 @@ import std.array : join, replicate;
 import std.format : format;
 import std.math : fmod;
 import std.process : environment;
-import std.stdio : File;
+import std.stdio : File, stderr, stdout;
 import std.string : indexOf, splitLines, strip, toLower;
 
 import mbaete.markdown : highlightMarkdown;
@@ -137,14 +137,40 @@ bool isTerminal(File stream)
         return false;
 }
 
+/// Set once from the flags: --color forces the stderr console,
+/// --no-color silences every stream.
+private bool forceStderrColor;
+private bool disableColor;
+
+/// Carry the --color / --no-color decisions into the color contract.
+void colorPolicy(const bool force, const bool disable)
+{
+    forceStderrColor = force;
+    disableColor = disable;
+}
+
 /// Styling for a stream: a terminal, with NO_COLOR unset and TERM sane.
+/// A forced stderr beats NO_COLOR the way the reference's console
+/// does; a dumb terminal still has no color to force.
 bool colorFor(File stream)
 {
+    if (disableColor)
+        return false;
+    if (forceStderrColor && stream.fileno() == stderr.fileno())
+        return environment.get(termEnv) != dumbTerm;
     if (environment.get(noColorEnv).length)
         return false;
     if (environment.get(termEnv) == dumbTerm)
         return false;
     return isTerminal(stream);
+}
+
+/// Whether the reference's console writes to this stream: a real
+/// terminal, or stderr with --color forcing output into a pipe.
+bool consoleWrites(File stream)
+{
+    return isTerminal(stream)
+        || (forceStderrColor && stream.fileno() == stderr.fileno());
 }
 
 /// Whether the decorative animations may play: the env var is unset
@@ -187,12 +213,12 @@ string bannerFrame(const bool color, const size_t frame)
 }
 
 /// Play the wordmark's gradient in place, one frame every
-/// `bannerFrameMillis`, then leave the settled banner standing. The
-/// caller has already found a terminal; without color, or with the
-/// animations off, it writes the settled banner once.
+/// `bannerFrameMillis`, then leave the settled banner standing.
+/// Animation needs a real terminal: without one, without color, or
+/// with the animations off, it writes the settled banner once.
 void animateBanner(File stream, const bool color)
 {
-    if (!color || !animationsEnabled())
+    if (!color || !isTerminal(stream) || !animationsEnabled())
     {
         stream.writeln(banner(color));
         return;
@@ -558,6 +584,37 @@ version (unittest)
         auto tmp = File.tmpfile();
         assert(!isTerminal(tmp));
         assert(!colorFor(tmp));
+    }
+
+    @("the color flags beat the environment the way the reference does")
+    unittest
+    {
+        const savedNoColor = environment.get(noColorEnv);
+        const savedTerm = environment.get(termEnv);
+        scope (exit)
+        {
+            if (savedNoColor.length)
+                environment[noColorEnv] = savedNoColor;
+            else
+                environment.remove(noColorEnv);
+            if (savedTerm.length)
+                environment[termEnv] = savedTerm;
+            else
+                environment.remove(termEnv);
+            colorPolicy(false, false);
+        }
+        environment.remove(noColorEnv);
+        environment[termEnv] = "xterm-256color";
+        colorPolicy(true, false);
+        assert(colorFor(stderr));      // forced: ignores isatty and NO_COLOR
+        environment[noColorEnv] = "1";
+        assert(colorFor(stderr));      // --color beats NO_COLOR
+        assert(consoleWrites(stderr)); // and opens the console to the pipe
+        environment[termEnv] = dumbTerm;
+        assert(!colorFor(stderr));     // a dumb terminal still wins
+        colorPolicy(false, true);
+        assert(!colorFor(stderr) && !colorFor(stdout)); // silences every stream
+        assert(consoleWrites(stderr) == isTerminal(stderr)); // writes follow the tty
     }
 
     @("model text sits behind a bar on every line")
