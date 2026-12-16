@@ -116,4 +116,4 @@ Output lands in `build/mbaete`.
 Talks to an OpenAI-compatible server: `OPENAI_API_BASE` (default
 `http://127.0.0.1:8080/v1`), `OPENAI_API_KEY`, `MBAETE_MODEL` (default
 `qwen3.6-35b-a3b`). Project config: `mbaete.toml`; state: `.mbaete/`.
-Apache-2.0.
+Apache-2.0. The ported reference is acknowledged in ACKNOWLEDGMENTS.md.

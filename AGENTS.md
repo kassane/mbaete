@@ -132,8 +132,8 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - Version bumps: patch only for small changes; move the minor (0.y) only for big feature releases; CI, tooling and docs land without a bump.
 
 ## License
-mbaete is Apache-2.0; the vendored reference is MIT (compatible). Keep the reference's
-MIT attribution wherever code is ported verbatim (NOTICE/LICENSE when they land).
+mbaete is Apache-2.0; the vendored reference is MIT (compatible). The MIT attribution
+for ported code lives in ACKNOWLEDGMENTS.md, referenced from LICENSE.
 
 ## Extra references
 - bounded-array gist (nogc fixed-capacity buffer, MIT): https://gist.github.com/kassane/ff9b05c2a5b3fa7d8a6ae30881dac08a. Vendor `source/bounded_array.d` when REPL history/session slicing lands (needs drop-oldest eviction, which the raw type lacks).
