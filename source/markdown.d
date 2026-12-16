@@ -6,6 +6,7 @@ import std.ascii : isWhite;
 import std.regex : Regex, matchFirst, regex;
 import std.string : indexOf;
 
+import mbaete.codelex : highlightCode;
 import mbaete.sanitize : stripControls;
 
 /++
@@ -26,16 +27,18 @@ private enum ansiReset = "\033[0m";
 /// One rule of the reference's lexer: the pattern, what each group
 /// carries (its SGR attributes, "" for plain, null for a group the
 /// reference reads but never prints), the group it hands to its inline
-/// state (0 for none), and whether the pattern opens with `^` and so
-/// may fire only where a line opens. A rule with no groups at all
-/// prints its whole match plain, which is what every such rule in the
-/// reference does.
+/// state (0 for none), whether the pattern opens with `^` and so may
+/// fire only where a line opens, and whether one group holds code the
+/// reference lexes in the language the fence named. A rule with no
+/// groups at all prints its whole match plain, which is what every
+/// such rule in the reference does.
 private struct Rule
 {
     Regex!char pattern;
     string[] styles;
     int tail;
     bool line;
+    bool fence;
 }
 
 /// The reference's root state: the block rules, inline state last.
@@ -60,7 +63,7 @@ shared static this()
         // the language fence: the reference reads its groups itself,
         // skipping the wrapper around the space and the trailing note
         Rule(regex("^(\\s*```)([\\w\\-]+)(([^\\S\\n]+)(.*))?(\\n)([\\s\\S]*?)((?m)^\\s*```$\\n)"),
-            ["33", "33", null, "90", "", "90", "33", "33"], 0, true),
+            ["33", "33", null, "90", "", "90", "33", "33"], 0, true, true),
     ];
     inlineRules = [
         Rule(regex(`^\\.`), [], 0, false),
@@ -199,6 +202,12 @@ private bool take(ref string[] styles, ref bool[] begins, const(char)[] window,
                     continue;
                 auto group = m.captures[i];
                 if (!group.length)
+                    continue;
+                // Group 7 is the code itself: a language the catalog
+                // knows colors it token by token, any other keeps the
+                // one run the fence gave it.
+                if (rule.fence && i == 7
+                        && highlightCode(group, m.captures[2], styles, begins))
                     continue;
                 if (rule.tail == i)
                     scan(styles, begins, group, false);

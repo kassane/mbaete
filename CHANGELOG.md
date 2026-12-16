@@ -4,6 +4,17 @@
 
 Added:
 
+- A fence's language colors the code inside it (`source/codelex.d`,
+  `source/markdown.d`): the lexer catalog's rules for text, python
+  and zig run over the block, so a keyword, a name or a number comes
+  back in the theme's color where the reference colors it, and a
+  token the theme leaves unstyled joins the plain run around it.
+  The rules carry over as the catalog spells them, cut to fit a line
+  and rejoined, with a pattern the reference only tries at the
+  cursor gated the same way, so every token opens its own run even
+  beside a neighbor of the same color. A language no lexer answers
+  to keeps the one yellow run the fence already gave it.
+
 - `--color` and `--no-color` join the color contract (`source/cli.d`,
   `source/ui.d`, `source/spinner.d`, `source/app.d`): forcing opens
   ANSI on stderr even into a pipe, beating NO_COLOR the way the
@@ -21,10 +32,8 @@ Added:
   the left bar, so headings, fences, quotes, lists and links carry
   color while the words stay plain, wrapped at the window's width
   minus the bar. The rules, the style of every group and the word
-  wrap are the reference's -- one escape per token, plain runs bare
-  -- so a piped oracle and this port agree byte for byte; a fence
-  with a known language still renders as one color instead of the
-  nested language's tokens.
+  wrap are the reference's, one escape per token with plain runs
+  bare, so a piped oracle and this port agree byte for byte.
 
 - The wordmark's gradient animates (`source/ui.d`): twelve frames
   sweep the red-to-gold ramp along the wordmark and its reflection
