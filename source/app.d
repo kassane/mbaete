@@ -34,7 +34,8 @@ import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
 import mbaete.input : CommandOutcome, ParsedInput, commandHelp,
-    parseInputLine, unknownCommandText;
+    isCommandScript, parseInputLine, replOnlyCommand, replOnlyText,
+    unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
@@ -914,8 +915,19 @@ int main(string[] args)
     ctx.messagesBox = boxAddressOf(messages);
 
     if (task !is null)
+    {
+        auto view = TurnView(stderr, cleanThinking, colorFor(stderr));
+        const script = isCommandScript(task);
+        if (script && (opts.oneshotCommands || cfg.oneshotCommands))
+            return runInputScript(task, provider, messages, schemas, ctx, opts,
+                contextBudget, view);
+        // Piped input comes from somewhere else, so a script stays a
+        // prompt unless the flag says otherwise.
+        if (script)
+            stderr.writeln(warningBlock(scriptNeedsFlag, colorFor(stderr)));
         return runTask(task, provider, messages, schemas, ctx, opts.maxTurns,
-            contextBudget, TurnView(stderr, cleanThinking, colorFor(stderr)));
+            contextBudget, view);
+    }
 
     // Chrome (wordmark, header, prompt) goes where a person can see it:
     // stdout when that is a terminal, otherwise stderr. The session
@@ -1140,6 +1152,118 @@ int main(string[] args)
                 stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
         }
     }
+}
+
+/// What a script-looking task gets when the flag that would dispatch it
+/// was not passed: it stays a prompt, and the run says so on stderr.
+enum scriptNeedsFlag = "input looks like a command script but "
+    ~ "--oneshot-commands was not set; treating as plain text.";
+
+/++
+One-shot command script: each line runs through the handlers the prompt
+uses, and only the last line that produced output reaches stdout, so a
+pipe sees one answer. What a step says on the way there (a custom
+command's status, an error a later line supersedes) goes to stderr. A
+stop answer ends the script; a failed turn ends it too, with no answer.
+Exits 1 when the last step failed, 2 when the turn cap ended a run
+before an answer, else 0.
++/
+private int runInputScript(const(string) text, ref Provider provider,
+    ref ChatMessage[] messages, JSONValue schemas, ref ToolContext ctx,
+    ref CliOptions opts, const size_t contextBudget, TurnView view)
+{
+    string lastText; /// the last step that produced output
+    bool lastError; /// whether that step failed
+    bool exhausted; /// the turn cap ended a run before an answer
+    RevertState revert; // nothing an earlier run left behind
+    foreach (rawLine; text.splitLines)
+    {
+        const parsed = parseInputLine(rawLine);
+        if (!parsed.raw.length)
+            continue;
+        string question = parsed.raw;
+        string label;
+        if (parsed.isCustom)
+        {
+            // The command's output becomes this turn's prompt; everything
+            // it says on the way goes to stderr, so stdout stays the answer.
+            auto run = runCustomCommand(parsed.raw, ctx.baseDir, provider.model,
+                estimateBytes(messages), contextBudget);
+            if (run.error.length)
+            {
+                stderr.writeln(errorBlock(run.error, colorFor(stderr)));
+                continue;
+            }
+            if (run.relay.length)
+                stderr.writeln(stripControls(stripEscapes(run.relay)));
+            if (run.note.length)
+            {
+                stderr.writeln(hintLine(run.note, colorFor(stderr)));
+                continue;
+            }
+            if (run.warning.length)
+            {
+                stderr.writeln(warningBlock(run.warning, colorFor(stderr)));
+                if (!run.content.length)
+                    continue;
+            }
+            stderr.writeln(hintLine(run.status, colorFor(stderr)));
+            question = run.content;
+            label = run.historyLabel;
+        }
+        else if (parsed.isCommand)
+        {
+            // The prompt keeps a few commands for itself; a script refuses
+            // them by name rather than running them here.
+            if (replOnlyCommand(parsed.cmd))
+            {
+                lastText = replOnlyText(parsed.cmd);
+                lastError = true;
+                continue;
+            }
+            const outcome = runCommand(parsed, provider, messages, schemas,
+                ctx, opts, contextBudget, revert);
+            // An answer here is the step's visible output: kept, not printed,
+            // until the script has run out of lines.
+            if (outcome.text.length)
+            {
+                lastText = outcome.text;
+                lastError = outcome.isError;
+            }
+            if (outcome.stop)
+                break;
+            continue;
+        }
+        messages ~= userChatMessage(question);
+        string answer;
+        try
+        {
+            answer = runTurns(provider, messages, schemas, ctx, opts.maxTurns,
+                contextBudget, view);
+        }
+        catch (Exception e)
+        {
+            view.error("error: " ~ e.msg); // the rest of the script is skipped
+            return 1;
+        }
+        if (!answer.length)
+        {
+            writeContinue(ctx.baseDir, messages); // turn cap: no answer
+            exhausted = true;
+            break;
+        }
+        lastText = answer;
+        lastError = false;
+        appendHistory(ctx.baseDir, question, answer, label);
+    }
+    // A terminal gets inert text, a pipe gets the bytes as produced.
+    if (lastText.length)
+        writeln(isTerminal(stdout) ? stripControls(lastText) : lastText);
+    if (lastError)
+        return 1;
+    if (exhausted)
+        return 2;
+    return 0;
 }
 
 /++

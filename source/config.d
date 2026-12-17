@@ -91,6 +91,8 @@ struct Config
     string[] skillsDir;
     /// Turn off the read-before-write guard; --no-read-guard too.
     bool noReadGuard;
+    /// Allow / and ! command dispatch in one-shot mode; the flag too.
+    bool oneshotCommands;
     /// Mask recognized credential tokens before they reach the provider.
     bool encryptSecrets;
     /// Persistent 256-bit key, hex-encoded; empty means a fresh random one.
@@ -173,6 +175,9 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 break;
             case "no_read_guard":
                 cfg.noReadGuard = boolValue(key, value);
+                break;
+            case "oneshot_commands":
+                cfg.oneshotCommands = boolValue(key, value);
                 break;
             case "encrypt_secrets":
                 cfg.encryptSecrets = boolValue(key, value);
@@ -427,6 +432,19 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "proj2"));
         write(buildPath(tmp, "proj2", projectConfigFileName), "no_instructions = false\n");
         assert(!loadConfig(buildPath(tmp, "proj2")).noInstructions);
+    }
+
+    @("oneshot_commands reads from config")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "oneshot_commands = true\n");
+        assert(loadConfig(buildPath(tmp, "proj")).oneshotCommands);
     }
 
     @("global config dir honors XDG_CONFIG_HOME")

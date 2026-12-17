@@ -36,6 +36,8 @@ struct CliOptions
 {
     bool helpRequested;
     bool repl;
+    /// Allow / and ! command dispatch in one-shot mode.
+    bool oneshotCommands;
     string model;
     string baseUrl;
     string apiKey;
@@ -138,7 +140,9 @@ CliOptions parseCli(string[] args)
             &opts.addDirs,
             "add-dir-ro", "grant read-only access to an extra directory (repeatable)",
             &opts.addDirRo,
-            "repl", "start an interactive session (the default)", &opts.repl);
+            "repl", "start an interactive session (the default)", &opts.repl,
+            "oneshot-commands", "Allow / and ! command dispatch in one-shot mode.",
+            &opts.oneshotCommands);
     }
     catch (GetOptException e)
         throw new CliError(e.msg);
@@ -216,6 +220,7 @@ General:
 
 Modes:
   --repl                  start an interactive session (the default)
+  --oneshot-commands      Allow / and ! command dispatch in one-shot mode.
 
 Provider and model:
   --model MODEL           model identifier (overrides env and config)
@@ -406,6 +411,14 @@ version (unittest)
         const o = parseCli(["m", "--skills-dir", "/a", "--skills-dir", "/b"]);
         assert(o.skillsDirs == ["/a", "/b"]);
         assert(helpText.canFind("--no-skills") && helpText.canFind("--skills-dir DIR"));
+    }
+
+    @("cli maps the oneshot commands flag")
+    unittest
+    {
+        assert(parseCli(["m", "--oneshot-commands"]).oneshotCommands);
+        assert(!parseCli(["m"]).oneshotCommands);
+        assert(helpText.canFind("--oneshot-commands"));
     }
 
     @("cli maps the read guard flag")

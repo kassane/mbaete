@@ -4,6 +4,19 @@
 
 Added:
 
+- One-shot command dispatch (`--oneshot-commands`, `oneshot_commands` in
+  config, `source/app.d`, `source/input.d`): a task whose first line names
+  a slash command or a `!name` runs as a script, one line at a time
+  through the handlers the prompt uses, instead of as a prompt. Only the
+  last line that produced output is printed, on stdout, so a pipe sees one
+  answer, and what a step says on the way there (a custom command's status,
+  its stderr, an error a later line supersedes) goes to stderr. A `!!` line
+  never counts as a script, and the commands the prompt keeps for itself
+  (`!!`, `/copy`) are refused by name. A step that stops ends the script and
+  a failed turn ends it with no answer; the exit code is 1 for a failed last
+  step, 2 when the turn cap is reached, 0 otherwise. Without the flag a
+  script-looking task is treated as plain text and the run says so.
+
 - Custom `!name` commands run from the prompt (`source/customcmd.d`,
   `source/input.d`, `source/app.d`): a line opening with `!` and a
   name resolves against the global commands directory in four tiers,

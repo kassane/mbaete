@@ -29,6 +29,7 @@ struct CommandInfo
     string arg; /// the usage fragment after the names, empty when it takes none
     string argType; /// what its argument completes against ("" = nothing)
     CommandOption[] options; /// flags /help lists under the command
+    bool replOnly; /// a one-shot script refuses it by name instead of running it
 }
 
 /// What a command leaves behind for the prompt to do with.
@@ -49,12 +50,13 @@ only source for both dispatch and /help, so a command cannot be run
 without being listed, or listed without being run.
 +/
 enum CommandInfo[string] inputCommands = [
-    "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>"),
+    "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>",
+        "", null, true),
     "/add-dir": CommandInfo("Grant read+write access to a directory", "<path>", "dir_path"),
     "/add-dir-ro": CommandInfo("Grant read-only access to a directory", "<path>",
         "dir_path"),
     "/clear": clearInfo,
-    "/copy": CommandInfo("Copy last output to clipboard"),
+    "/copy": CommandInfo("Copy last output to clipboard", "", "", null, true),
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
     "/help": CommandInfo("Show this help message"),
@@ -126,6 +128,27 @@ ParsedInput parseInputLine(const(char)[] line)
 }
 
 /++
+Whether one-shot input should run as a command script: the first
+non-blank line names a slash command or a bang command. A `!!` line is
+deliberate text rather than a script, so the shell stays at the prompt.
++/
+bool isCommandScript(const(char)[] text)
+{
+    foreach (rawLine; text.splitLines)
+    {
+        const parsed = parseInputLine(rawLine);
+        if (!parsed.raw.length)
+            continue;
+        if (parsed.isCustom)
+            return true;
+        if (parsed.isCommand && parsed.cmd == "!!")
+            return false;
+        return parsed.isCommand;
+    }
+    return false;
+}
+
+/++
 The /help listing, built from the registry so the two cannot drift:
 commands that share a description share a row, and the usage fragment
 stands between the names and the description.
@@ -162,6 +185,22 @@ string commandHelp()
 string unknownCommandText(const(string) cmd)
 {
     return "error: unknown command " ~ cmd ~ ". Run /help to list commands.";
+}
+
+/++
+Whether the prompt keeps this command for itself, so a one-shot script
+refuses it by name rather than running it here.
++/
+bool replOnlyCommand(const(string) cmd)
+{
+    const info = cmd in inputCommands;
+    return info !is null && info.replOnly;
+}
+
+/// What a one-shot script says about a command the prompt keeps for itself.
+string replOnlyText(const(string) cmd)
+{
+    return cmd ~ " is not available in oneshot mode.";
 }
 
 /// The reference's column rule: short labels stand beside the text.
@@ -267,6 +306,27 @@ version (unittest)
     {
         assert(parseInputLine("\n\n  /help  \n\n").cmd == "/help");
         assert(parseInputLine("one\n\ntwo").raw == "one\n\ntwo");
+    }
+
+    @("one-shot input is a script when its first line names a command")
+    unittest
+    {
+        assert(isCommandScript("/status"));
+        assert(isCommandScript("  \n/status"));
+        assert(isCommandScript("/help\n/status"));
+        assert(isCommandScript("!greet"));
+        assert(!isCommandScript("!! echo hi"));
+        assert(!isCommandScript("! foo"));
+        assert(!isCommandScript("hello"));
+        assert(!isCommandScript(""));
+    }
+
+    @("the prompt keeps !! and /copy for itself")
+    unittest
+    {
+        assert(replOnlyCommand("!!") && replOnlyCommand("/copy"));
+        assert(!replOnlyCommand("/status") && !replOnlyCommand("/bogus"));
+        assert(replOnlyText("/copy") == "/copy is not available in oneshot mode.");
     }
 
     @("help lists the registry with the shared descriptions on one row")
