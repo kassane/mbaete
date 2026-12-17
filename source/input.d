@@ -12,6 +12,7 @@ struct ParsedInput
     string cmd; /// the command name, folded to lower case
     string cmdArg; /// its argument, the continuation lines joined back
     bool isCommand; /// a `/...` line, or `!!`
+    bool isCustom; /// a `!name` line, run from the commands directory
 }
 
 /// One flag a command takes besides its argument, and what the flag does.
@@ -76,8 +77,9 @@ enum CommandInfo[string] inputCommands = [
 Parse one line the way the reference does: the first line names the
 command and everything after it is its argument, so a command can be
 handed a whole block of text. A line that starts with `/` is a command
-whatever follows, and a name the registry does not have is refused by
-the caller rather than passed on as a task.
+whatever follows, a line that opens with `!` and a name is a custom
+command the runner resolves, and a name the registry does not have is
+refused by the caller rather than passed on as a task.
 +/
 ParsedInput parseInputLine(const(char)[] line)
 {
@@ -92,6 +94,18 @@ ParsedInput parseInputLine(const(char)[] line)
     // Quick shell: !! <command> runs and prints, no model involved.
     if (first == "!!" || first.startsWith("!! "))
         return ParsedInput(text, "!!", first[2 .. $].strip, true);
+
+    // A bang command: !name runs from the commands directory, and a
+    // bang with a space after it is a sentence that happens to open
+    // with one. The name and its argument are split later, by the runner.
+    if (first.startsWith("!") && first.length > 1
+        && !first[1 .. $].startsWith(" "))
+    {
+        ParsedInput custom;
+        custom.raw = text;
+        custom.isCustom = true;
+        return custom;
+    }
 
     if (first.startsWith("/"))
     {
@@ -201,8 +215,19 @@ version (unittest)
         got = parseInputLine("!!");
         assert(got.cmd == "!!" && !got.cmdArg.length);
 
-        // A name that merely opens with the quick shell's bytes is a task.
-        assert(!parseInputLine("!!bang").isCommand);
+        // A name that merely opens with the quick shell's bytes is a
+        // custom command, not the quick shell.
+        const bang = parseInputLine("!!bang");
+        assert(bang.isCustom && !bang.isCommand);
+
+        // A bang with a name behind it is custom; with a space it is
+        // a sentence, and so is a bang on its own.
+        const custom = parseInputLine("!greet the room");
+        assert(custom.isCustom && !custom.isCommand);
+        assert(custom.raw == "!greet the room");
+        assert(parseInputLine("!\tgreet").isCustom);
+        assert(!parseInputLine("! greet").isCustom);
+        assert(!parseInputLine("!").isCustom);
 
         // Whatever follows the slash is the command, so a bare one is one too.
         assert(parseInputLine("/").cmd == "/");

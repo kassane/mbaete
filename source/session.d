@@ -45,9 +45,11 @@ Append a timestamped Q&A entry. Empty answers are skipped; when the file
 would exceed the cap the oldest entries go first (the whole file clears
 when even one entry cannot fit). A transcript that will not write is
 reported on stderr and skipped: the answer the run already produced
-stands on its own.
+stands on its own. `label` stands in for the question when the turn was
+not asked as one, the way a custom command's turn is not.
 +/
-void appendHistory(const(string) baseDir, const(string) question, const(string) answer)
+void appendHistory(const(string) baseDir, const(string) question,
+    const(string) answer, const(string) label = null)
 {
     if (!answer.strip.length)
         return;
@@ -55,8 +57,9 @@ void appendHistory(const(string) baseDir, const(string) question, const(string) 
     {
         auto path = buildPath(baseDir, runtimeDirName, historyRelPath);
         mkdirRecurse(dirName(path));
+        const shown = label.length ? label : question;
         auto entry = historyEntryHeader ~ historyStamp() ~ "** - *"
-            ~ preview(question, historyQuestionChars) ~ "*\n\n" ~ answer ~ "\n\n";
+            ~ preview(shown, historyQuestionChars) ~ "*\n\n" ~ answer ~ "\n\n";
         if (exists(path) && getSize(path) + entry.length > maxHistoryBytes)
             trimHistoryFile(path, maxHistoryBytes > entry.length
                     ? maxHistoryBytes - entry.length : 0);
@@ -842,10 +845,14 @@ version (unittest)
             removeScratch(dir);
         appendHistory(dir, "first question", "first answer");
         appendHistory(dir, "second question", "   ");
+        appendHistory(dir, "the output", "labeled answer", "[!greet] !greet");
         auto text = readText(buildPath(dir, runtimeDirName, historyRelPath));
         assert(text.canFind("first answer"));
         assert(!text.canFind("second question"));
         assert(text.canFind("**") && text.canFind(" - *first question*"));
+        // A label stands in for the question the turn did not have.
+        assert(text.canFind(" - *[!greet] !greet*"));
+        assert(text.canFind("labeled answer") && !text.canFind(" - *the output*"));
 
         string longQ;
         foreach (_; 0 .. 210)

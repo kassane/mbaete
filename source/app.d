@@ -28,6 +28,7 @@ import mbaete.snapshot : SnapshotState;
 import mbaete.spinner : Spinner;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, dropMiddleTurns,
     estimateBytes, fitRequest, looksLikeContextOverflow;
+import mbaete.customcmd : runCustomCommand;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
@@ -40,7 +41,8 @@ import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoo
 import mbaete.modelprefs : completionPool, favoriteToggleText, loadPrefs,
     recordRecent, toggleFavorite;
 import mbaete.provider;
-import mbaete.sanitize : sanitizeThinking, stripControls, stripLeakedHeads;
+import mbaete.sanitize : sanitizeThinking, stripControls, stripEscapes,
+    stripLeakedHeads;
 import mbaete.skills : SkillInfo, discoverSkills, formatSkillCatalog, injectSkillMentions;
 import mbaete.skills_cli : runSkillsCli, skillsCliCommand;
 import mbaete.summaries : SummaryState, summarizeSystemPrompt;
@@ -57,7 +59,7 @@ import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
 import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor,
     colorPolicy, consoleWrites, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
-    promptEcho, quitHintText, turnRule;
+    promptEcho, quitHintText, turnRule, warningBlock;
 
 /// A refused request retries once at a quarter of the budget, leaving
 /// fitRequest room to cut before it sends again.
@@ -1051,6 +1053,38 @@ int main(string[] args)
         // registry does not have is said so instead of being passed on,
         // so a path or a sentence that opens with "/" is refused too.
         const parsed = parseInputLine(line);
+        // A custom command runs here: its output becomes the next user
+        // message, its status line stands in for the echo, and the
+        // transcript rows it by the line that asked for it.
+        string label;
+        bool skipEcho;
+        if (parsed.isCustom)
+        {
+            auto run = runCustomCommand(parsed.raw, ctx.baseDir, provider.model,
+                estimateBytes(messages), contextBudget);
+            if (run.error.length)
+            {
+                stderr.writeln(errorBlock(run.error, colorFor(stderr)));
+                continue;
+            }
+            if (run.relay.length)
+                stderr.writeln(stripControls(stripEscapes(run.relay)));
+            if (run.note.length)
+            {
+                stdout.writeln(hintLine(run.note, colorFor(stdout)));
+                continue;
+            }
+            if (run.warning.length)
+            {
+                stderr.writeln(warningBlock(run.warning, colorFor(stderr)));
+                if (!run.content.length)
+                    continue;
+            }
+            stdout.writeln(hintLine(run.status, colorFor(stdout)));
+            question = run.content;
+            label = run.historyLabel;
+            skipEcho = true;
+        }
         if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
@@ -1073,7 +1107,7 @@ int main(string[] args)
             }
             continue;
         }
-        if (!echoedOnStdout)
+        if (!skipEcho && !echoedOnStdout)
             stdout.writeln(promptEcho(question, colorFor(stdout)));
 
         interruptRequested = false; // an interrupt spent last turn is not owed
@@ -1087,7 +1121,7 @@ int main(string[] args)
             if (answer.length)
             {
                 stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
-                appendHistory(ctx.baseDir, question, answer);
+                appendHistory(ctx.baseDir, question, answer, label);
             }
             else
                 writeContinue(ctx.baseDir, messages); // turn cap: no answer

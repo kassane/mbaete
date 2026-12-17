@@ -5,15 +5,17 @@ module mbaete.completer;
 What the prompt offers when Tab is pressed.
 
 Candidates come from what already exists: the command registry the
-prompt dispatches from, the skill catalog the session discovered, and
-the model catalog a listing already fetched. Anything a completion would
-promise but the port does not do -- the custom `!` commands, the path
-arguments, the `@file` mentions -- is left alone rather than suggested.
+prompt dispatches from, the skill catalog the session discovered, the
+model catalog a listing already fetched, and the commands directory a
+`!` name resolves in. Anything a completion would promise but the port
+does not do -- the path arguments, the `@file` mentions -- is left
+alone rather than suggested.
 +/
 
-import std.algorithm : sort, startsWith;
+import std.algorithm : canFind, sort, startsWith;
 import std.string : toLower;
 
+import mbaete.customcmd : discoverCommands;
 import mbaete.input : inputCommands;
 import mbaete.provider : reasoningLevels;
 import mbaete.skills : SkillInfo, findSkillPrefix;
@@ -28,13 +30,15 @@ struct Completion
 
 /++
 Candidates for the text typed up to the cursor, in the order the
-reference tries them: a line opening with `/` completes its command, and
-once a space has settled the name the argument's own type completes
-next -- model ids through `modelCandidates`, which must stay cheap and
-network-free, and the reasoning levels -- then a `$skill` mention at the
-end. The command and skill lists come back sorted, so their order does
-not depend on how a table is walked; the argument lists keep the order
-their source gives them, since that order carries meaning.
+reference tries them: a line opening with `/` completes its command, a
+line opening with `!` completes the name behind it while no space has
+been typed, and once a space has settled the name the argument's own
+type completes next -- model ids through `modelCandidates`, which must
+stay cheap and network-free, and the reasoning levels -- then a
+`$skill` mention at the end. The command, bang and skill lists come
+back sorted, so their order does not depend on how a table is walked;
+the argument lists keep the order their source gives them, since that
+order carries meaning.
 +/
 Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog,
     string[] delegate() modelCandidates = null)
@@ -60,6 +64,19 @@ Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog,
             return sorted(options);
         }
         return argumentCompletions(text, cut, modelCandidates);
+    }
+
+    // A bang with no space behind it yet: the name itself is still
+    // being typed, and the whole line is what a candidate replaces.
+    if (before.length && before[0] == '!' && !before.canFind(' '))
+    {
+        const string text = before.idup;
+        const partial = text[1 .. $];
+        Completion[] options;
+        foreach (const name; discoverCommands())
+            if (name.startsWith(partial))
+                options ~= Completion(text.length, "!" ~ name, "");
+        return sorted(options);
     }
 
     const string text = before.idup;
@@ -253,6 +270,58 @@ version (unittest)
 
         assert(completions("no mention", catalog).length == 0);
         assert(completions("a$al", catalog).length == 0); // the marker is in a word
+    }
+
+    @("a ! line completes the name behind it")
+    unittest
+    {
+        import std.array : replace;
+        import std.conv : to;
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+        import std.path : buildPath;
+        import std.process : environment;
+        import std.uuid : randomUUID;
+
+        import mbaete.config : globalDirName, xdgConfigEnv;
+        import mbaete.customcmd : commandsDirName;
+
+        SkillInfo[string] catalog;
+        // A commands directory of the test's own, gone again after.
+        const root = buildPath(tempDir(), "mbaete-completer-"
+                ~ randomUUID().toString.replace("-", ""));
+        const dir = buildPath(root, globalDirName, commandsDirName);
+        mkdirRecurse(dir);
+        const previous = environment.get(xdgConfigEnv);
+        const had = previous.length > 0;
+        environment[xdgConfigEnv] = root;
+        scope (exit)
+        {
+            if (had)
+                environment[xdgConfigEnv] = previous;
+            else
+                environment.remove(xdgConfigEnv);
+            rmdirRecurse(root);
+        }
+        write(buildPath(dir, "greet"), "hello");
+        write(buildPath(dir, "context"), "a template");
+        write(buildPath(dir, "dup.sh"), "a");
+        write(buildPath(dir, "dup.py"), "b");
+
+        auto got = completions("!", catalog);
+        // The stem tie is not a name to offer; the two others are.
+        assert(got.length == 2, got.length.to!string);
+        assert(got[0].text == "!context" && got[1].text == "!greet"); // sorted
+        assert(got[0].back == 1 && !got[0].display.length);
+
+        got = completions("!gr", catalog);
+        assert(got.length == 1 && got[0].text == "!greet");
+        assert(got[0].back == "!gr".length);
+
+        // A space ends the name, and nothing matches a name that is not
+        // there. The line is replaced whole, bang and all.
+        assert(completions("!greet ", catalog).length == 0);
+        assert(completions("!none", catalog).length == 0);
+        assert(completions("plain text", catalog).length == 0);
     }
 
     @("candidates share their longest prefix")

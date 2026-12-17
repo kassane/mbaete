@@ -4,6 +4,22 @@
 
 Added:
 
+- Custom `!name` commands run from the prompt (`source/customcmd.d`,
+  `source/input.d`, `source/app.d`): a line opening with `!` and a
+  name resolves against the global commands directory in four tiers,
+  exact name then stem, executable then text, a tie inside a tier
+  naming both files as an ambiguity. A script gets the project root
+  as its first argument, the typed argument as its second, the
+  project root as its working directory, the model id in its
+  environment and thirty seconds; its stdout becomes the next user
+  message, its stderr is relayed with the streams kept apart, and
+  what it produced is cut to the context that is left before it is
+  injected. A text file is inlined instead, its `$1` and `$@`
+  standing in for the argument, and the line shows as
+  `[!name] output:` or `[!name] inline: <path>` where the echo would
+  have been, with the transcript rowed `[!name] <line>`. Tab after a
+  `!` offers the names the directory holds.
+
 - A fence's language colors the code inside it (`source/codelex.d`,
   `source/markdown.d`): the lexer catalog's rules for text, python
   and zig run over the block, so a keyword, a name or a number comes
