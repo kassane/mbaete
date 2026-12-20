@@ -44,6 +44,9 @@ private enum CommandInfo exitInfo = CommandInfo("Exit the REPL");
 private enum CommandInfo clearInfo = CommandInfo(
         "Reset conversation to initial state");
 
+/// The one flag /compact takes: middle turns leave with the rest.
+enum compactDropFlag = "--drop";
+
 /++
 Every command the prompt handles without the model. This registry is the
 only source for both dispatch and /help, so a command cannot be run
@@ -56,6 +59,9 @@ enum CommandInfo[string] inputCommands = [
     "/add-dir-ro": CommandInfo("Grant read-only access to a directory", "<path>",
         "dir_path"),
     "/clear": clearInfo,
+    "/compact": CommandInfo("Compress conversation context", "", "",
+        [CommandOption(compactDropFlag,
+            "Also remove middle turns for more aggressive reduction")]),
     "/copy": CommandInfo("Copy last output to clipboard", "", "", null, true),
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),

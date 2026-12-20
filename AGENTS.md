@@ -55,11 +55,16 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
   except synthetic injections, drops the lowest-scoring half behind a model
   recap (the static compaction marker when the summary fails or is empty)
   and the caller retries the smaller view once at the full budget when it
-  shrank, else falls through to the quarter-budget path; request-level
-  only, history never rewritten (the reference mutates it), and an
-  interrupted turn never re-sends; the recap chain's middle rung is the
-  rolling summary from `summaries.d`, offered under `summaryRecapPrefix`
-  when a live summary fails)
+  shrank, else falls through to the quarter-budget path; the overflow path
+  is request-level only, history never rewritten (the reference mutates
+  it), and an interrupted turn never re-sends; `/compact` is the command
+  that rewrites it for real: `shrinkOldResults` cuts the tool results
+  older turns left behind with the newest 2 turns kept whole, `--drop`
+  lets the middle turns leave behind a recap written back into the
+  session, and `invalidateIndexCheckpoint` runs behind the rewrite so a
+  restore cannot address a stale position; the recap chain's middle rung
+  is the rolling summary from `summaries.d`, offered under
+  `summaryRecapPrefix` when a live summary fails)
 - agent.py `CompactionState` -> `source/summaries.d` (`SummaryState`: every
   10 completed turns the recent turns are summarized into a rolling
   entry, the whole thing gated by `proactive_summaries` in config; past 5
@@ -90,7 +95,7 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
   nothing; `findFilePrefix` holds the boundary the `@` marker sits on,
   which is the word boundary `isWordByte` in `skills.d` already draws)
 - `fmt.py` `llm_spinner` -> `source/spinner.d` (phase-cycling spinner on stderr while a request waits: six verb/color/frame phases walk the clock at 3/8/15/25/40s, the label's parenthesized tail survives every verb, an elapsed timer sits beside it; a redraw thread at `spinnerRefreshHz` while the request is in flight, no-op when stderr is not a terminal, `stop` safe on a turn that threw; the label is `Thinking (turn n/max)` from `runTurns`)
-- `input_commands.py` + `input_dispatch.py` -> `source/input.d` (the registry and the parser behind the prompt: `parseInputLine` takes the first line as the command and everything under it as its argument, so a command can be handed a whole block; `!! <command>` runs a shell and prints, with no model involved; a line opening with `!` and a name parses as a custom command (`isCustom`) for the runner to resolve, a bang with a space after it staying plain text; `/clear` and `/new` drop the conversation, the scratchpad, the checklist, the checkpoints and the file guard, and take the resume file with them; `/status` and `/tools` report the session as it stands; `/help` builds its listing from the registry so the two cannot drift; `/model` and `/reasoning` change what the session sends -- a listing or a show when there is no argument, a plain set when there is one, and a `-` that puts the previous value back -- with the model matched case-insensitively against the catalog and an unknown id or level refused with the list it was checked against; and a name the registry does not have is refused with the reference's wording instead of being passed on as a task; `/add-dir`, `/add-dir-ro`, `/extend`, `/copy`, `/save`, `/unsave` and `/restore` are registered the same way, the two dir commands carrying an `argType="dir_path"` that `completer.d` completes against the directory the argument names; a flag a command takes rides `CommandOption` and `/help` prints it under the command, which is where `/model --fav [ID]` shows; `isCommandScript` decides
+- `input_commands.py` + `input_dispatch.py` -> `source/input.d` (the registry and the parser behind the prompt: `parseInputLine` takes the first line as the command and everything under it as its argument, so a command can be handed a whole block; `!! <command>` runs a shell and prints, with no model involved; a line opening with `!` and a name parses as a custom command (`isCustom`) for the runner to resolve, a bang with a space after it staying plain text; `/clear` and `/new` drop the conversation, the scratchpad, the checklist, the checkpoints and the file guard, and take the resume file with them; `/status` and `/tools` report the session as it stands; `/help` builds its listing from the registry so the two cannot drift; `/model` and `/reasoning` change what the session sends -- a listing or a show when there is no argument, a plain set when there is one, and a `-` that puts the previous value back -- with the model matched case-insensitively against the catalog and an unknown id or level refused with the list it was checked against; and a name the registry does not have is refused with the reference's wording instead of being passed on as a task; `/add-dir`, `/add-dir-ro`, `/extend`, `/copy`, `/save`, `/unsave`, `/restore` and `/compact` are registered the same way, the two dir commands carrying an `argType="dir_path"` that `completer.d` completes against the directory the argument names; a flag a command takes rides `CommandOption` and `/help` prints it under the command, which is where `/model --fav [ID]` and `/compact --drop` show; `isCommandScript` decides
   whether one-shot input is a script (the first non-blank line names a
   slash command or a bang command, and a `!!` line stays plain text), and
   `CommandInfo.replOnly` carries the mode bit a script reads through

@@ -67,6 +67,8 @@ static immutable droppableUserPrefixes = ["[image]"];
 enum excerptMessageCap = 2000;
 /// Turns kept at the end of the conversation when condensing (reference: keep_tail = 3).
 enum keepTailTurns = 3;
+/// Turns left whole by a manual compaction (reference: skips the last 2).
+enum keepRecentTurns = 2;
 /// Prefix on the AI recap message, verbatim from the reference
 /// (RECAP_MARKER plus its framing tail).
 enum recapPrefix = "[non-instructional context recap — this is a factual"
@@ -209,6 +211,25 @@ private size_t shrinkResult(ref ChatMessage[] view, size_t index)
 }
 
 /++
+The permanent half of a request's sizing: the tool results older turns
+left behind shrink to the size fitRequest would cut them to, written into
+the history this time instead of only into the view it sends. The newest
+two turns stay whole, which is what the reference keeps: the model may
+still be working on them. Returns how many results shrank.
++/
+size_t shrinkOldResults(ref ChatMessage[] messages)
+{
+    const ranges = turnRanges(messages);
+    const cutoff = ranges.length > keepRecentTurns
+        ? ranges.length - keepRecentTurns : 0;
+    size_t shrunk;
+    foreach (const range; ranges[0 .. cutoff])
+        foreach (i; range[0] .. range[1])
+            shrunk += shrinkResult(messages, i);
+    return shrunk;
+}
+
+/++
 True when a refusal reads like a context-overflow rejection: the strict
 tier patterns only (see overflowPhrasings). The loose tier and the bare
 413 rule stay out — this port always knows its window, so an unrelated
@@ -230,29 +251,39 @@ can orphan a result. Every other message is its own turn.
 ChatMessage[][] groupIntoTurns(ChatMessage[] messages)
 {
     ChatMessage[][] turns;
+    foreach (const range; turnRanges(messages))
+        turns ~= messages[range[0] .. range[1]].dup;
+    return turns;
+}
+
+/++
+Index form of groupIntoTurns: the `[start, past-the-end)` span of each
+turn, so a pass that only needs positions walks the history without
+copying it first.
++/
+private size_t[2][] turnRanges(const ChatMessage[] messages)
+{
+    size_t[2][] ranges;
     for (size_t i = 0; i < messages.length; )
     {
-        auto msg = messages[i];
-        if (msg.role != assistantRole || !msg.toolCalls.length)
+        const start = i;
+        if (messages[i].role != assistantRole || !messages[i].toolCalls.length)
         {
-            turns ~= [msg];
-            ++i;
-            continue;
-        }
-        string[] callIds;
-        foreach (call; msg.toolCalls)
-            callIds ~= call.id;
-        auto turn = [msg];
-        ++i;
-        while (i < messages.length && messages[i].role == toolRole
-                && canFind(callIds, messages[i].toolCallId))
-        {
-            turn ~= messages[i];
             ++i;
         }
-        turns ~= turn;
+        else
+        {
+            string[] callIds;
+            foreach (call; messages[i].toolCalls)
+                callIds ~= call.id;
+            ++i;
+            while (i < messages.length && messages[i].role == toolRole
+                    && canFind(callIds, messages[i].toolCallId))
+                ++i;
+        }
+        ranges ~= [start, i];
     }
-    return turns;
+    return ranges;
 }
 
 /++
@@ -393,6 +424,31 @@ ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
     foreach (t; turns[$ - keepTailTurns .. $])
         view ~= t;
     return view;
+}
+
+/++
+/compact: the history itself shrinks, which no request does, since a fit
+only ever changes the view it sends. The tool results older turns left
+behind are cut first, then `dropMiddle` lets the middle turns leave behind
+a recap the way the overflow path does, but written back into the session
+instead of riding in one request. Returns the report the command prints,
+in the reference's own words.
++/
+string compactHistory(ref ChatMessage[] messages, const bool dropMiddle,
+    string delegate(const(string)) summarize = null,
+    const(string) summaryFallback = null)
+{
+    const before = estimateBytes(messages) / bytesPerToken;
+    shrinkOldResults(messages);
+    ChatMessage[] dropped;
+    if (dropMiddle)
+        dropped = dropMiddleTurns(messages, summarize, summaryFallback);
+    if (dropped !is null)
+        messages = dropped;
+    const after = estimateBytes(messages) / bytesPerToken;
+    // A recap longer than what it replaces still reads as no saving.
+    return format("compacted: %s -> %s tokens (%s saved)",
+            before, after, before > after ? before - after : 0);
 }
 
 version (unittest)
@@ -688,5 +744,42 @@ version (unittest)
         assert(text.indexOf("[assistant] " ~ big(2_000)) == 0);
         assert(text.indexOf(big(2_001)) < 0);
         assert(text.indexOf("[user] ask") >= 0);
+    }
+
+    @("/compact shrinks older tool results, the newest turns stay whole")
+    unittest
+    {
+        ChatMessage[] messages = [
+            systemChatMessage("sys"),
+            userChatMessage("q"),
+            callerOf("", "tc1"),
+            toolChatMessage("read_file", big(2_000), "tc1"),
+            assistantChatMessage("mid"),
+            assistantChatMessage("done"),
+        ];
+        const report = compactHistory(messages, false);
+        assert(report.startsWith("compacted: "));
+        assert(messages.length == 6); // nothing dropped, nothing added
+        const shrunk = messages[3].getAllTextContent();
+        assert(shrunk.length < toolResultPruneBytes);
+        assert(shrunk.indexOf("bytes truncated") >= 0);
+        // The last two turns are the reference's, kept as they were.
+        assert(messages[4].getAllTextContent() == "mid");
+        assert(messages[5].getAllTextContent() == "done");
+        assert(shrinkOldResults(messages) == 0); // a second pass changes nothing
+    }
+
+    @("with --drop the middle leaves behind a recap in the history")
+    unittest
+    {
+        auto messages = condenseFixture();
+        const report = compactHistory(messages, true,
+            (const(string) text) { assert(text.length); return "the recap"; });
+        assert(report.startsWith("compacted: "));
+        assert(messages.length == 9); // four middle turns became one recap
+        assert(messages[2].role == assistantRole);
+        assert(messages[2].getAllTextContent().startsWith(recapPrefix));
+        assert(messages[2].getAllTextContent().indexOf("the recap") >= 0);
+        assert(messages[$ - 1].getAllTextContent() == "done");
     }
 }

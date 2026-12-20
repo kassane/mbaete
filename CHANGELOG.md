@@ -4,6 +4,18 @@
 
 Added:
 
+- `/compact` (`source/context.d`, `source/app.d`, `source/input.d`): the
+  history itself shrinks, which no request does, since a fit only ever
+  changes the view it sends. The tool results older turns left behind are
+  cut to the size a request would cut them to, the newest two turns stay
+  whole, and the answer reads `compacted: X -> Y tokens (Z saved)` in the
+  reference's own words. With `--drop` the middle turns leave too, behind
+  a model recap with the rolling summaries and then the static marker
+  standing in when it yields nothing, written back into the session the
+  way the overflow path writes it into one request. The checkpoints lose
+  their index behind the rewrite, so a restore cannot address a stale
+  position.
+
 - Tab completes paths (`source/completer.d`, `source/skills.d`): a
   `dir_path` argument on `/add-dir` and `/add-dir-ro` lists the
   directories of the path typed behind it, and an `@` mention lists the

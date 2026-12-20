@@ -26,14 +26,14 @@ import mbaete.command : copyToClipboard, resolveCommands, runCommandCall,
 import mbaete.completer : completions;
 import mbaete.snapshot : SnapshotState;
 import mbaete.spinner : Spinner;
-import mbaete.context : FittedRequest, budgetFor, bytesPerToken, dropMiddleTurns,
-    estimateBytes, fitRequest, looksLikeContextOverflow;
+import mbaete.context : FittedRequest, budgetFor, bytesPerToken, compactHistory,
+    dropMiddleTurns, estimateBytes, fitRequest, looksLikeContextOverflow;
 import mbaete.customcmd : runCustomCommand;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
-import mbaete.input : CommandOutcome, ParsedInput, commandHelp,
+import mbaete.input : CommandOutcome, ParsedInput, commandHelp, compactDropFlag,
     isCommandScript, parseInputLine, replOnlyCommand, replOnlyText,
     unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
@@ -217,6 +217,9 @@ private CommandOutcome runCommand(const ParsedInput parsed,
 
     case "/restore":
         return restoreCollapseCommand(messages, provider, ctx);
+
+    case "/compact":
+        return compactCommand(parsed.cmdArg, messages, provider, ctx);
 
     case "/clear", "/new":
         return CommandOutcome(clearConversation(messages, ctx));
@@ -597,6 +600,27 @@ private string clearConversation(ref ChatMessage[] messages, ToolContext ctx)
         ctx.tracker.reset();
     clearContinue(ctx.baseDir);
     return format("context cleared (%s messages removed)", dropped);
+}
+
+/++
+/compact: the history itself shrinks, which no request does, since a fit
+only ever changes the view it sends. The recap call runs on a by-value
+provider copy like every other short summary, and the checkpoints lose
+their index behind the rewrite so a restore cannot address a stale
+position. `--drop` is the flag that lets the middle turns leave too.
++/
+private CommandOutcome compactCommand(const(string) arg, ref ChatMessage[] messages,
+    ref Provider provider, ref ToolContext ctx)
+{
+    Provider summarizer = provider;
+    string delegate(const(string)) summarize = (const(string) text)
+        => summarizeExcerpt(summarizer, text);
+    const fallback = ctx.summaries !is null ? ctx.summaries.fullSummary() : null;
+    const report = compactHistory(messages, arg.strip == compactDropFlag,
+            summarize, fallback);
+    if (ctx.snapshot !is null)
+        ctx.snapshot.invalidateIndexCheckpoint();
+    return CommandOutcome(report);
 }
 
 /++
