@@ -4,6 +4,19 @@
 
 Added:
 
+- Tab completes paths (`source/completer.d`, `source/skills.d`): a
+  `dir_path` argument on `/add-dir` and `/add-dir-ro` lists the
+  directories of the path typed behind it, and an `@` mention lists the
+  files and directories behind it, both read out of the directory the
+  text points at after a leading `~` expands. Only the last segment of
+  the path is what a candidate replaces, so the marker and the
+  directory in front of it stay in the line, and directories alone are
+  offered to a directory argument. A directory that is absent or
+  unreadable offers nothing rather than an error, and a completer never
+  raises. The boundary an `@` marker sits on is the word boundary the
+  `$skill` marker already uses, so an address in prose is not a
+  mention.
+
 - One-shot command dispatch (`--oneshot-commands`, `oneshot_commands` in
   config, `source/app.d`, `source/input.d`): a task whose first line names
   a slash command or a `!name` runs as a script, one line at a time

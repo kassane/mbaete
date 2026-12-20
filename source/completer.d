@@ -6,19 +6,20 @@ What the prompt offers when Tab is pressed.
 
 Candidates come from what already exists: the command registry the
 prompt dispatches from, the skill catalog the session discovered, the
-model catalog a listing already fetched, and the commands directory a
-`!` name resolves in. Anything a completion would promise but the port
-does not do -- the path arguments, the `@file` mentions -- is left
-alone rather than suggested.
+model catalog a listing already fetched, the commands directory a
+`!` name resolves in, and the directory a path argument or an `@file`
+mention names. Nothing is offered that the port does not do.
 +/
 
 import std.algorithm : canFind, sort, startsWith;
-import std.string : toLower;
+import std.file : DirEntry, SpanMode, dirEntries, isDir;
+import std.path : baseName, expandTilde;
+import std.string : lastIndexOf, toLower;
 
 import mbaete.customcmd : discoverCommands;
 import mbaete.input : inputCommands;
 import mbaete.provider : reasoningLevels;
-import mbaete.skills : SkillInfo, findSkillPrefix;
+import mbaete.skills : SkillInfo, findSkillPrefix, isWordByte;
 
 /// What one candidate would put in the line.
 struct Completion
@@ -33,12 +34,14 @@ Candidates for the text typed up to the cursor, in the order the
 reference tries them: a line opening with `/` completes its command, a
 line opening with `!` completes the name behind it while no space has
 been typed, and once a space has settled the name the argument's own
-type completes next -- model ids through `modelCandidates`, which must
-stay cheap and network-free, and the reasoning levels -- then a
-`$skill` mention at the end. The command, bang and skill lists come
-back sorted, so their order does not depend on how a table is walked;
-the argument lists keep the order their source gives them, since that
-order carries meaning.
+type completes next, which is model ids through `modelCandidates` (it
+must stay cheap and network-free), the reasoning levels, or the
+directories a `dir_path` argument names. Then a `$skill` mention at the
+end completes against the discovered catalog, and behind that an `@`
+mention completes the file path it carries. The command, bang, skill
+and path lists come back sorted, so their order does not depend on how
+a table is walked; the argument lists keep the order their source gives
+them, since that order carries meaning.
 +/
 Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog,
     string[] delegate() modelCandidates = null)
@@ -81,21 +84,28 @@ Completion[] completions(const(char)[] before, const(SkillInfo[string]) catalog,
 
     const string text = before.idup;
     const prefix = findSkillPrefix(text);
-    if (prefix is null)
+    if (prefix !is null)
+    {
+        Completion[] options;
+        foreach (const name; catalog.keys)
+            if (name.startsWith(prefix))
+                options ~= Completion(prefix.length, name,
+                    catalog[name].description);
+        return sorted(options);
+    }
+
+    const filePrefix = findFilePrefix(text);
+    if (filePrefix is null)
         return null;
-    Completion[] options;
-    foreach (const name; catalog.keys)
-        if (name.startsWith(prefix))
-            options ~= Completion(prefix.length, name,
-                catalog[name].description);
-    return sorted(options);
+    return pathCompletions(filePrefix, false);
 }
 
 /++
 What the argument of an already-named command offers. Its type decides:
-`model` against the ids the catalog cache holds, `reasoning` against the
-levels plus the revert mark, and a command with no type -- or a name the
-registry does not have -- offers nothing.
+`dir_path` against the directories the typed path names, `model` against
+the ids the catalog cache holds, `reasoning` against the levels plus the
+revert mark, and a command with no type -- or a name the registry does
+not have -- offers nothing.
 +/
 private Completion[] argumentCompletions(const string text, const size_t cut,
     string[] delegate() modelCandidates)
@@ -113,6 +123,8 @@ private Completion[] argumentCompletions(const string text, const size_t cut,
     const string typed = text[start .. $];
     const prefix = typed.toLower;
 
+    if (info.argType == "dir_path")
+        return pathCompletions(typed, true);
     if (info.argType == "model")
     {
         if (modelCandidates is null)
@@ -141,6 +153,129 @@ private Completion[] argumentCompletions(const string text, const size_t cut,
     return null;
 }
 
+/++
+The partial file path typed after an `@` in `text`, under the boundary
+rule the skill marker uses: the `@` sits on a word boundary, and every
+character behind it is one a path may hold. Null when the cursor is not
+in a mention, an empty string when only the marker is typed, which
+offers the working directory.
++/
+string findFilePrefix(const(string) text)
+{
+    const at = text.lastIndexOf('@');
+    if (at < 0)
+        return null;
+    if (at > 0 && isWordByte(text[at - 1]))
+        return null;
+    const partial = text[at + 1 .. $];
+    foreach (const c; partial)
+        if (!isPathChar(c))
+            return null;
+    return partial;
+}
+
+/// A byte a path may hold behind its `@`: letters, digits, and the
+/// four marks `._/~-`.
+private bool isPathChar(const char c)
+{
+    return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '/'
+        || c == '~' || c == '-';
+}
+
+/++
+The candidates the directory a path names offers: its entries sorted by
+name, each one whose name begins with the last segment of the text, and
+for a `dir_path` argument only the directories among them. A `~` at the
+front expands first, but what a candidate replaces in the line is the
+last segment as typed, since that is what the buffer holds. A directory
+that is absent or unreadable offers nothing, and a completer must never
+raise.
++/
+private Completion[] pathCompletions(const string typed, const bool onlyDirectories)
+{
+    string expanded;
+    try
+        expanded = expandTilde(typed);
+    catch (Exception)
+        expanded = typed;
+
+    const string dir = pathDir(expanded);
+    const string wanted = pathBase(expanded);
+    const string typedName = pathBase(typed);
+    const string look = dir.length ? dir : ".";
+
+    bool readable;
+    try
+        readable = isDir(look);
+    catch (Exception)
+        readable = false;
+    if (!readable)
+        return null;
+
+    Completion[] options;
+    try
+    {
+        foreach (entry; dirEntries(look, SpanMode.shallow))
+        {
+            const string name = baseName(entry.name);
+            if (!name.startsWith(wanted))
+                continue;
+            if (onlyDirectories && !isDirectoryOf(entry))
+                continue;
+            options ~= Completion(typedName.length, name, "");
+        }
+    }
+    catch (Exception)
+        return null;
+    return sorted(options);
+}
+
+/// A directory test that never raises: a link that will not resolve
+/// reads as not a directory, which is what asking the file system
+/// would say too.
+private bool isDirectoryOf(DirEntry entry)
+{
+    try
+        return entry.isDir;
+    catch (Exception)
+        return false;
+}
+
+/++
+Everything before the last slash of `text`, with any run of slashes
+behind it trimmed away unless the whole part is slashes, which is the
+root. Empty when there is no slash at all.
++/
+private string pathDir(const string text)
+{
+    const slash = text.lastIndexOf('/');
+    if (slash < 0)
+        return "";
+    const string head = text[0 .. slash + 1];
+    bool allSlashes = true;
+    foreach (const c; head)
+        if (c != '/')
+        {
+            allSlashes = false;
+            break;
+        }
+    if (allSlashes)
+        return head;
+    size_t end = head.length;
+    while (end && head[end - 1] == '/')
+        end--;
+    return head[0 .. end];
+}
+
+/// Everything past the last slash of `text`, which is the segment a
+/// candidate replaces. The whole text when it holds no slash.
+private string pathBase(const string text)
+{
+    const slash = text.lastIndexOf('/');
+    return slash < 0 ? text : text[slash + 1 .. $];
+}
+
 /// The longest run every candidate starts with, which is the most a
 /// first Tab can put in the line when several candidates match.
 string commonPrefix(const(string) a, const(string) b)
@@ -164,6 +299,28 @@ version (unittest)
     private string[] explodingModels()
     {
         throw new Exception("no catalog");
+    }
+
+    /// A working directory of the test's own, with `body` run inside it
+    /// and the process put back where it was afterwards.
+    private void inOwnDirectory(void delegate(string root) body)
+    {
+        import std.array : replace;
+        import std.file : chdir, getcwd, mkdirRecurse, rmdirRecurse, tempDir;
+        import std.path : buildPath;
+        import std.uuid : randomUUID;
+
+        const root = buildPath(tempDir(), "mbaete-paths-"
+                ~ randomUUID().toString.replace("-", ""));
+        mkdirRecurse(root);
+        const previous = getcwd();
+        chdir(root);
+        scope (exit)
+        {
+            chdir(previous);
+            rmdirRecurse(root);
+        }
+        body(root);
     }
 
     @("a / line completes its command, and a space ends that")
@@ -322,6 +479,115 @@ version (unittest)
         assert(completions("!greet ", catalog).length == 0);
         assert(completions("!none", catalog).length == 0);
         assert(completions("plain text", catalog).length == 0);
+    }
+
+    @("a dir_path argument completes the directories it names")
+    unittest
+    {
+        import std.conv : to;
+        import std.file : mkdirRecurse, write;
+        import std.path : buildPath;
+
+        SkillInfo[string] catalog;
+        inOwnDirectory((string root) {
+            mkdirRecurse(buildPath(root, "alpha"));
+            mkdirRecurse(buildPath(root, "alpine"));
+            write(buildPath(root, "notes.txt"), "x");
+
+            // Nothing typed: every directory of the working one, sorted.
+            auto got = completions("/add-dir ", catalog);
+            assert(got.length == 2, got.length.to!string);
+            assert(got[0].text == "alpha" && got[1].text == "alpine");
+            assert(got[0].back == 0, "the candidate goes at the cursor");
+
+            got = completions("/add-dir al", catalog);
+            assert(got.length == 2 && got[0].text == "alpha");
+            assert(got[0].back == 2, "only what was typed after the command");
+
+            // The segment may sit behind a directory of its own, and
+            // the argument may name the working directory outright.
+            got = completions("/add-dir ./al", catalog);
+            assert(got.length == 2 && got[0].text == "alpha");
+            got = completions("/add-dir-ro " ~ root ~ "/", catalog);
+            assert(got.length == 2 && got[0].text == "alpha");
+            assert(got[0].back == 0);
+
+            // A file is never offered to a directory argument.
+            assert(completions("/add-dir no", catalog).length == 0);
+
+            // A directory that is not there offers nothing, and the
+            // completer answers instead of raising.
+            assert(completions("/add-dir /no/such/place/x", catalog).length == 0);
+            assert(completions("/add-dir /no/such/place/", catalog).length == 0);
+
+            // The tilde is the home directory before the listing is
+            // read, so both spellings offer the same entries.
+            const home = expandTilde("~");
+            assert(completions("/add-dir ~/", catalog).length
+                == completions("/add-dir " ~ home ~ "/", catalog).length);
+        });
+    }
+
+    @("an @mention completes the path behind it")
+    unittest
+    {
+        import std.conv : to;
+        import std.file : mkdirRecurse, write;
+        import std.path : buildPath;
+
+        SkillInfo[string] catalog;
+
+        // The boundary rule, on its own.
+        assert(findFilePrefix("review @./sr") == "./sr");
+        assert(findFilePrefix("review @") == "");
+        assert(findFilePrefix("@src") == "src");
+        assert(findFilePrefix("(@src/foo") == "src/foo");
+        assert(findFilePrefix(",@path") == "path");
+        assert(findFilePrefix("a @old text @./ne") == "./ne"); // the rightmost
+        assert(findFilePrefix("@~/docs") == "~/docs");
+        assert(findFilePrefix("user@example.com") is null); // an address
+        assert(findFilePrefix("review @foo,") is null); // punctuation behind it
+        assert(findFilePrefix("@my file.txt") is null); // a space behind it
+        assert(findFilePrefix("plain text") is null);
+        assert(findFilePrefix("") is null);
+
+        inOwnDirectory((string root) {
+            write(buildPath(root, "agent.py"), "");
+            write(buildPath(root, "tools.py"), "");
+            mkdirRecurse(buildPath(root, "src"));
+
+            // Files and directories alike, sorted, and only the last
+            // segment is what a candidate replaces.
+            auto got = completions("review @", catalog);
+            assert(got.length == 3, got.length.to!string);
+            assert(got[0].text == "agent.py" && got[1].text == "src"
+                && got[2].text == "tools.py");
+            assert(got[0].back == 0);
+
+            got = completions("review @ag", catalog);
+            assert(got.length == 1 && got[0].text == "agent.py");
+            assert(got[0].back == 2);
+
+            got = completions("review @src", catalog);
+            assert(got.length == 1 && got[0].text == "src");
+            assert(got[0].back == 3, "the marker and the typed part stay");
+
+            // What a candidate inserts lands straight behind the @,
+            // since the marker itself is never part of the segment.
+            got = completions("@" ~ buildPath(root, "ag"), catalog);
+            assert(got.length == 1 && got[0].text == "agent.py");
+            assert(got[0].back == 2);
+
+            // Prose with an @ in it, and a path that is not there.
+            assert(completions("mail me @now here", catalog).length == 0);
+            assert(completions("user@host", catalog).length == 0);
+            assert(completions("@no/such/place/", catalog).length == 0);
+            assert(completions("@~/no-such-place/", catalog).length == 0);
+
+            // A slash command settles its argument, so no path follows it.
+            assert(completions("/help @" ~ buildPath(root, "ag"),
+                catalog).length == 0);
+        });
     }
 
     @("candidates share their longest prefix")

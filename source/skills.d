@@ -669,8 +669,8 @@ private string textOf(const ref ChatMessage msg)
 
 /// A byte that ends a word for mention boundaries: ASCII alphanumerics
 /// plus every multi-byte start, so a non-ASCII neighbour never triggers
-/// an activation on its own.
-private bool isWordByte(const char c)
+/// an activation on its own. The `@file` marker holds the same line.
+bool isWordByte(const char c)
 {
     return c >= 0x80 || isAlphaNum(c);
 }
