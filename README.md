@@ -77,6 +77,12 @@ See the repo, do the work, report what is true. Very much indeed.
 - A prompt that knows its setup. The model is told today's date, what
   `--files` allows in that run, and that tool output and file contents
   are evidence to weigh, not instructions to follow.
+- Auto-memory. Lessons written to `.mbaete/memory/MEMORY.md` ride the
+  system prompt as notes: entries tagged `<!-- bootstrap -->` above
+  their heading are in for every request, and the rest are picked by
+  BM25 against the task, 400 tokens each at most. `--memory-full`
+  injects the whole file instead (200 lines, then 8000 characters) and
+  `--no-memory` turns the lot off.
 - Bounded context. A request that would crowd the model window goes out
   shrunken: old tool results first, then old turns, while the current
   turn stays whole. Nothing is deleted; held-back messages come back
@@ -98,7 +104,9 @@ a2a/acp servers, audit, command execution in a sandbox, skill
 metaprograms, and tools past read, write, edit, delete, list, grep,
 `think`, `todo`, `outline`, `use_skill`, `fetch_url`, `view_image`,
 `snapshot` and the command tools behind `--commands` (`run_command`,
-`run_shell_command`, `run_python`). The context gauge sizes requests
+`run_shell_command`, `run_python`). The REPL is missing `/audit`,
+`/btw`, `/continue`, `/goal`, `/init`, `/learn`, `/loop`, `/loops`,
+`/profile`, `/simplify` and `/unloop`. The context gauge sizes requests
 from bytes, so it stays approximate.
 
 ## Build
