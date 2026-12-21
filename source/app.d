@@ -33,9 +33,10 @@ import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
-import mbaete.input : CommandOutcome, ParsedInput, commandHelp, compactDropFlag,
-    isCommandScript, learnCommand, learnPrompt, parseInputLine, replOnlyCommand,
-    replOnlyText, unknownCommandText;
+import mbaete.input : CommandOutcome, ParsedInput, btwAbortText, btwCommand,
+    btwNeedsTty, btwUsage, commandHelp, compactDropFlag, continueCommand,
+    continueHistoryLabel, isCommandScript, learnCommand, learnPrompt,
+    parseInputLine, replOnlyCommand, replOnlyText, unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.memory : loadMemory;
@@ -1103,6 +1104,7 @@ int main(string[] args)
         // transcript rows it by the line that asked for it.
         string label;
         bool skipEcho;
+        bool skipMessage; // /continue asks nothing new of the history
         // The line as typed is what the echo shows; a turn that runs on
         // another prompt still answers to the line that asked for it.
         const typed = question;
@@ -1140,6 +1142,35 @@ int main(string[] args)
             question = learnPrompt;
             label = learnCommand;
         }
+        else if (parsed.isCommand && parsed.cmd == btwCommand)
+        {
+            // /btw answers off to the side: its fork carries the question
+            // and the session keeps neither the messages nor the answer.
+            if (!interactive)
+            {
+                stderr.writeln(errorBlock(btwNeedsTty, colorFor(stderr)));
+                continue;
+            }
+            if (!parsed.cmdArg.strip.length)
+            {
+                stderr.writeln(errorBlock(btwUsage, colorFor(stderr)));
+                continue;
+            }
+            interruptRequested = false; // a line submitted starts clean
+            ctrlCArmed = false;
+            runSideTurn(provider, messages, parsed.cmdArg, schemas, ctx,
+                opts.maxTurns, contextBudget, cleanThinking);
+            continue;
+        }
+        else if (parsed.isCommand && parsed.cmd == continueCommand)
+        {
+            // The history already holds the ask; the loop runs it again
+            // with no new message in the way.
+            stdout.writeln(hintLine("continuing agent loop...",
+                colorFor(stdout)));
+            label = continueHistoryLabel;
+            skipMessage = true;
+        }
         else if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
@@ -1167,7 +1198,8 @@ int main(string[] args)
 
         interruptRequested = false; // an interrupt spent last turn is not owed
         ctrlCArmed = false; // a submitted line disarms Ctrl-C
-        messages ~= userChatMessage(question);
+        if (!skipMessage)
+            messages ~= userChatMessage(question);
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
@@ -1429,6 +1461,65 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     }
     view.error("warning: max turns reached, agent stopped.");
     return "";
+}
+
+/++
+One /btw turn: the history is copied, the copy runs on its own
+scratchpad, checklist, file guard and checkpoints, and the answer prints
+with no history row and no continue file behind it. `messages` is left
+exactly as it was, so the conversation is unchanged whether the turn
+answers, hits the cap or is interrupted.
++/
+private void runSideTurn(ref Provider provider, ref ChatMessage[] messages,
+    const(string) question, JSONValue schemas, ToolContext ctx,
+    const uint maxTurns, const size_t contextBudget, const bool cleanThinking)
+{
+    auto side = messages.dup;
+    side ~= userChatMessage(question);
+    // The side question sees the session's state and changes only its
+    // own copy of it.
+    if (ctx.thinking !is null)
+    {
+        auto thinking = new ThinkingState;
+        thinking.history = ctx.thinking.history.dup;
+        thinking.branchIds = ctx.thinking.branchIds.dup;
+        thinking.lastError = ctx.thinking.lastError;
+        ctx.thinking = thinking;
+    }
+    if (ctx.todo !is null)
+    {
+        auto todo = new TodoState;
+        todo.items = ctx.todo.items.dup;
+        ctx.todo = todo;
+    }
+    if (ctx.tracker !is null)
+        ctx.tracker = ctx.tracker.clone();
+    // Checkpoints and staged images start over: a restore in here can
+    // only address this fork, and a staged image never reaches the session.
+    if (ctx.snapshot !is null)
+        ctx.snapshot = new SnapshotState;
+    ctx.images = new ImageStash;
+    // Rolling summaries belong to the session, not to a discarded turn.
+    ctx.summaries = null;
+    ctx.messagesBox = boxAddressOf(side);
+    try
+    {
+        const answer = runTurns(provider, side, schemas, ctx, maxTurns,
+            contextBudget, TurnView(stdout, cleanThinking, colorFor(stdout)));
+        if (answer.length)
+            stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
+    }
+    catch (Exception e)
+    {
+        if (interruptRequested)
+        {
+            // The fork dies with the interrupt; the session never saw it.
+            interruptRequested = false;
+            stderr.writeln(warningBlock(btwAbortText, colorFor(stderr)));
+        }
+        else
+            stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+    }
 }
 
 /++

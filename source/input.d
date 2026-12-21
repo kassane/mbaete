@@ -1,7 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.input;
 
-import std.algorithm : canFind, sort, startsWith;
+import std.algorithm : canFind, endsWith, sort, startsWith;
 import std.array : join, replicate;
 import std.string : indexOf, splitLines, strip, toLower;
 
@@ -50,6 +50,24 @@ enum compactDropFlag = "--drop";
 /// The command that reviews the session and keeps what it learned.
 enum learnCommand = "/learn";
 
+/// The command that answers a question without keeping it.
+enum btwCommand = "/btw";
+
+/// The command that runs the loop again over the history as it stands.
+enum continueCommand = "/continue";
+
+/// The transcript row /continue leaves: the answer to the last ask.
+enum continueHistoryLabel = "(continued)";
+
+/// What /btw says when its turn is cut short: the session never saw it.
+enum btwAbortText = "/btw aborted; your conversation is unchanged.";
+
+/// What /btw says when a pipe, not a person, is driving the prompt.
+enum btwNeedsTty = "error: /btw is only available in the interactive REPL.";
+
+/// What /btw says when it is asked nothing.
+enum btwUsage = "usage: /btw <question>";
+
 /++
 The prompt /learn runs its turn on (reference: LEARN_PROMPT): the model
 goes back over the session and files what is worth keeping, in the
@@ -66,10 +84,12 @@ enum learnPrompt = "Review this session for concrete mistakes, confusions, or su
     ~ "reference them from MEMORY.md. If there is nothing worth noting, say so.";
 
 /++
-Every command the prompt answers itself, the one that reaches the model
-doing it on the fixed prompt named above. This registry is the only
-source for both dispatch and /help, so a command cannot be run without
-being listed, or listed without being run.
+Every command the prompt answers itself, the ones that reach the model
+riding the turn path: /learn on the fixed prompt named above, /btw on
+its argument with the conversation left alone, and /continue on the
+history as it stands. This registry is the only source for both dispatch
+and /help, so a command cannot be run without being listed, or listed
+without being run.
 +/
 enum CommandInfo[string] inputCommands = [
     "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>",
@@ -77,10 +97,14 @@ enum CommandInfo[string] inputCommands = [
     "/add-dir": CommandInfo("Grant read+write access to a directory", "<path>", "dir_path"),
     "/add-dir-ro": CommandInfo("Grant read-only access to a directory", "<path>",
         "dir_path"),
+    "/btw": CommandInfo("Ask a temporary question without changing context",
+        "<question>", "", null, true),
     "/clear": clearInfo,
     "/compact": CommandInfo("Compress conversation context", "", "",
         [CommandOption(compactDropFlag,
             "Also remove middle turns for more aggressive reduction")]),
+    "/continue": CommandInfo("Reset turn counter and continue the agent loop",
+        "", "", null, true),
     "/copy": CommandInfo("Copy last output to clipboard", "", "", null, true),
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
@@ -369,6 +393,25 @@ version (unittest)
         assert(learnPrompt.canFind(".mbaete/memory/MEMORY.md"));
         assert(learnPrompt.canFind("transient workspace state"));
         assert(isCommandScript(learnCommand));
+    }
+
+    @("/btw and /continue are the prompt's own commands")
+    unittest
+    {
+        const btw = inputCommands[btwCommand];
+        assert(btw.arg == "<question>");
+        assert(btw.replOnly); // a one-shot script refuses them by name
+        const cont = inputCommands[continueCommand];
+        assert(!cont.arg.length);
+        assert(cont.replOnly);
+        assert(commandHelp().canFind(btwCommand));
+        assert(commandHelp().canFind(continueCommand));
+        assert(commandHelp().canFind("Ask a temporary question"));
+        // What each one says when it cannot run, or its turn is cut short.
+        assert(btwUsage == "usage: /btw <question>");
+        assert(btwNeedsTty.startsWith("error: "));
+        assert(btwAbortText.endsWith("conversation is unchanged."));
+        assert(continueHistoryLabel == "(continued)");
     }
 
     @("help lists the registry with the shared descriptions on one row")

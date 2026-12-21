@@ -4,6 +4,19 @@
 
 Added:
 
+- `/btw` and `/continue` (`source/input.d`, `source/app.d`,
+  `source/tracker.d`): the two commands that reach the model without
+  joining the conversation. `/btw <question>` answers off to the side:
+  the history is forked, the fork runs on its own copy of the scratchpad,
+  checklist and file guard with fresh checkpoints and no rolling summary
+  of its own, the answer prints in place, and nothing lands in the
+  history, the transcript or the continue file. Ctrl-C mid-turn says
+  `/btw aborted; your conversation is unchanged.`, and a prompt that is
+  not a terminal refuses it. `/continue` says `continuing agent loop...`
+  and runs the loop again over the history as it stands with no new user
+  message, rowing the answer as `(continued)`. Both are refused in a
+  one-shot script the way the reference's REPL-only commands are.
+
 - `/learn` (`source/input.d`, `source/app.d`): the command that reviews
   the session and keeps what it learned. It runs the session over a fixed
   prompt in the reference's own words, with its paths pointing at
