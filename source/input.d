@@ -47,10 +47,29 @@ private enum CommandInfo clearInfo = CommandInfo(
 /// The one flag /compact takes: middle turns leave with the rest.
 enum compactDropFlag = "--drop";
 
+/// The command that reviews the session and keeps what it learned.
+enum learnCommand = "/learn";
+
 /++
-Every command the prompt handles without the model. This registry is the
-only source for both dispatch and /help, so a command cannot be run
-without being listed, or listed without being run.
+The prompt /learn runs its turn on (reference: LEARN_PROMPT): the model
+goes back over the session and files what is worth keeping, in the
+reference's own words with this port's paths.
++/
+enum learnPrompt = "Review this session for concrete mistakes, confusions, or surprises you "
+    ~ "encountered with tools, commands, APIs, or syntax. Persist concise notes "
+    ~ "to `.mbaete/memory/MEMORY.md` for any durable lessons that will help in "
+    ~ "future sessions. If you were confused by something, add a note so you do "
+    ~ "not repeat the mistake. Do not store transient workspace state that may "
+    ~ "change soon, such as whether a file currently exists, current branch "
+    ~ "contents, or one-off task status. Keep MEMORY.md short (bulleted notes). "
+    ~ "For detailed topics, create separate files in `.mbaete/memory/` and "
+    ~ "reference them from MEMORY.md. If there is nothing worth noting, say so.";
+
+/++
+Every command the prompt answers itself, the one that reaches the model
+doing it on the fixed prompt named above. This registry is the only
+source for both dispatch and /help, so a command cannot be run without
+being listed, or listed without being run.
 +/
 enum CommandInfo[string] inputCommands = [
     "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>",
@@ -66,6 +85,7 @@ enum CommandInfo[string] inputCommands = [
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
     "/help": CommandInfo("Show this help message"),
+    learnCommand: CommandInfo("Review session for mistakes and persist to memory"),
     "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
         "[name|-]", "model",
         [CommandOption("--fav [ID]", "Toggle favorite for the current or given model")]),
@@ -333,6 +353,22 @@ version (unittest)
         assert(replOnlyCommand("!!") && replOnlyCommand("/copy"));
         assert(!replOnlyCommand("/status") && !replOnlyCommand("/bogus"));
         assert(replOnlyText("/copy") == "/copy is not available in oneshot mode.");
+    }
+
+    @("/learn runs the fixed prompt and is listed like any command")
+    unittest
+    {
+        const info = inputCommands[learnCommand];
+        assert(info.desc == "Review session for mistakes and persist to memory");
+        assert(!info.replOnly); // a one-shot script may run it
+        assert(!info.arg.length); // its argument is the session, not a word
+        assert(commandHelp().canFind(learnCommand));
+        // The prompt points at this port's notes file and says what to
+        // leave out of it.
+        assert(learnPrompt.startsWith("Review this session"));
+        assert(learnPrompt.canFind(".mbaete/memory/MEMORY.md"));
+        assert(learnPrompt.canFind("transient workspace state"));
+        assert(isCommandScript(learnCommand));
     }
 
     @("help lists the registry with the shared descriptions on one row")

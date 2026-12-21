@@ -34,8 +34,8 @@ import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
 import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
 import mbaete.secrets : SecretShield;
 import mbaete.input : CommandOutcome, ParsedInput, commandHelp, compactDropFlag,
-    isCommandScript, parseInputLine, replOnlyCommand, replOnlyText,
-    unknownCommandText;
+    isCommandScript, learnCommand, learnPrompt, parseInputLine, replOnlyCommand,
+    replOnlyText, unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.memory : loadMemory;
@@ -1103,6 +1103,9 @@ int main(string[] args)
         // transcript rows it by the line that asked for it.
         string label;
         bool skipEcho;
+        // The line as typed is what the echo shows; a turn that runs on
+        // another prompt still answers to the line that asked for it.
+        const typed = question;
         if (parsed.isCustom)
         {
             auto run = runCustomCommand(parsed.raw, ctx.baseDir, provider.model,
@@ -1130,7 +1133,14 @@ int main(string[] args)
             label = run.historyLabel;
             skipEcho = true;
         }
-        if (parsed.isCommand)
+        else if (parsed.isCommand && parsed.cmd == learnCommand)
+        {
+            // /learn runs the session over the fixed prompt that keeps
+            // the notes fed; the echo still shows the line typed.
+            question = learnPrompt;
+            label = learnCommand;
+        }
+        else if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
                 ctx, opts, contextBudget, revert);
@@ -1153,7 +1163,7 @@ int main(string[] args)
             continue;
         }
         if (!skipEcho && !echoedOnStdout)
-            stdout.writeln(promptEcho(question, colorFor(stdout)));
+            stdout.writeln(promptEcho(typed, colorFor(stdout)));
 
         interruptRequested = false; // an interrupt spent last turn is not owed
         ctrlCArmed = false; // a submitted line disarms Ctrl-C
@@ -1243,6 +1253,13 @@ private int runInputScript(const(string) text, ref Provider provider,
             stderr.writeln(hintLine(run.status, colorFor(stderr)));
             question = run.content;
             label = run.historyLabel;
+        }
+        else if (parsed.isCommand && parsed.cmd == learnCommand)
+        {
+            // The same fixed prompt the REPL runs; a script prints no
+            // echo, only what the turn answers.
+            question = learnPrompt;
+            label = learnCommand;
         }
         else if (parsed.isCommand)
         {

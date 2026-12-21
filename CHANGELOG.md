@@ -4,6 +4,18 @@
 
 Added:
 
+- `/learn` (`source/input.d`, `source/app.d`): the command that reviews
+  the session and keeps what it learned. It runs the session over a fixed
+  prompt in the reference's own words, with its paths pointing at
+  `.mbaete/memory/MEMORY.md`, asking for concrete mistakes, confusions
+  and surprises with tools, commands, APIs or syntax and for nothing
+  transient to be filed. The turn goes through the normal path with its
+  tools, so the model can read the notes and write what is new, and
+  saying there is nothing worth noting is an answer like any other. The
+  typed line is what the echo shows, the history rows the answer as
+  `/learn`, and a one-shot script runs it the same way behind
+  `--oneshot-commands`.
+
 - Auto-memory injection (`source/memory.d`, `source/session.d`,
   `source/app.d`, `source/cli.d`, `source/config.d`): the notes in
   `.mbaete/memory/MEMORY.md` ride the system prompt in a `<memory>` frame
