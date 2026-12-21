@@ -4,6 +4,25 @@
 
 Added:
 
+- Auto-memory injection (`source/memory.d`, `source/session.d`,
+  `source/app.d`, `source/cli.d`, `source/config.d`): the notes in
+  `.mbaete/memory/MEMORY.md` ride the system prompt in a `<memory>` frame
+  behind a standing `## Memory` note that tells the model to keep the file
+  fed. The file parses into heading-delimited entries: a heading starts one,
+  unheaded text at the top is an entry of its own, an
+  `<!-- bootstrap -->` line immediately before a heading marks that entry
+  for every request (the line itself is metadata, never content), and
+  headings inside a fenced block do not count. Marked entries take a
+  400-token budget first, then 400 tokens of the rest go to the entries the
+  task ranks highest by Okapi BM25, five at most, ties broken by file order,
+  an entry that overflows cut to the room left and dropped when the room is
+  under 20 tokens. With no task the entries are taken in file order instead.
+  `--memory-full` (config `memory_full`) injects the whole file in place of
+  that pick, capped at 200 lines and then 8000 characters with a note where
+  a cap bites; `--no-memory` (config `no_memory`) turns the whole thing
+  off, the standing note included. A file that will not read or parse
+  counts as absent rather than failing the run.
+
 - `/compact` (`source/context.d`, `source/app.d`, `source/input.d`): the
   history itself shrinks, which no request does, since a fit only ever
   changes the view it sends. The tool results older turns left behind are

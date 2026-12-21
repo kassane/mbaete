@@ -50,6 +50,10 @@ struct CliOptions
     bool noCache;
     /// Skip instruction file loading (CLAUDE.md and AGENTS.md).
     bool noInstructions;
+    /// Leave auto-memory out of the prompt.
+    bool noMemory;
+    /// Inject all of MEMORY.md instead of the budgeted pick.
+    bool memoryFull;
     /// Skip configured MCP servers entirely.
     bool noMcp;
     /// Connect MCP servers declared in the project config (opt-in: a
@@ -114,6 +118,9 @@ CliOptions parseCli(string[] args)
             "no-cache", "skip the SQLite response cache", &opts.noCache,
             "no-instructions", "skip instruction files (CLAUDE.md and AGENTS.md)",
             &opts.noInstructions,
+            "no-memory", "Don't load auto-memory from .mbaete/memory/.", &opts.noMemory,
+            "memory-full", "Inject all of MEMORY.md into the prompt (skip budgeted "
+                ~ "retrieval)", &opts.memoryFull,
             "no-mcp", "skip configured MCP servers", &opts.noMcp,
             "mcp-project", "connect MCP servers declared in the project config",
             &opts.mcpProject,
@@ -242,6 +249,9 @@ Agent:
   --sanitize-thinking     strip leaked thinking markers from answers
   --no-cache               skip the SQLite response cache
   --no-instructions        skip instruction files (CLAUDE.md and AGENTS.md)
+  --no-memory             Don't load auto-memory from .mbaete/memory/.
+  --memory-full           Inject all of MEMORY.md into the prompt (skip
+                          budgeted retrieval).
   --no-mcp                skip configured MCP servers
   --mcp-project           connect MCP servers declared in the project config
   --mcp-config FILE       path to an MCP JSON config file (replaces the
@@ -427,6 +437,16 @@ version (unittest)
         assert(parseCli(["m", "--no-read-guard"]).noReadGuard);
         assert(!parseCli(["m"]).noReadGuard);
         assert(helpText.canFind("--no-read-guard"));
+    }
+
+    @("cli maps the memory flags")
+    unittest
+    {
+        assert(parseCli(["m", "--no-memory"]).noMemory);
+        assert(!parseCli(["m"]).noMemory);
+        assert(parseCli(["m", "--memory-full"]).memoryFull);
+        assert(!parseCli(["m"]).memoryFull);
+        assert(helpText.canFind("--no-memory") && helpText.canFind("--memory-full"));
     }
 
     @("the secrets flags are documented")

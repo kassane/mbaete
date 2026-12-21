@@ -73,6 +73,11 @@ struct Config
     bool proactiveSummaries;
     /// Skip instruction files; the --no-instructions flag wins too.
     bool noInstructions;
+    /// Leave auto-memory out of the prompt; --no-memory turns it off too.
+    bool noMemory;
+    /// Inject all of MEMORY.md instead of the budgeted pick; --memory-full
+    /// turns it on too.
+    bool memoryFull;
     /// Sampling temperature; NaN leaves the provider default in place.
     double temperature = double.nan;
     /// Reasoning effort the session starts with; empty leaves the
@@ -152,6 +157,12 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 break;
             case "no_instructions":
                 cfg.noInstructions = boolValue(key, value);
+                break;
+            case "no_memory":
+                cfg.noMemory = boolValue(key, value);
+                break;
+            case "memory_full":
+                cfg.memoryFull = boolValue(key, value);
                 break;
             case "no_mcp":
                 cfg.noMcp = boolValue(key, value);
@@ -432,6 +443,25 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "proj2"));
         write(buildPath(tmp, "proj2", projectConfigFileName), "no_instructions = false\n");
         assert(!loadConfig(buildPath(tmp, "proj2")).noInstructions);
+    }
+
+    @("memory_full and no_memory read from config")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "memory_full = true\nno_memory = true\n");
+        const global = loadConfig(buildPath(tmp, "proj"));
+        assert(global.memoryFull && global.noMemory);
+        mkdirRecurse(buildPath(tmp, "proj2"));
+        write(buildPath(tmp, "proj2", projectConfigFileName),
+            "memory_full = false\nno_memory = false\n");
+        const project = loadConfig(buildPath(tmp, "proj2"));
+        assert(!project.memoryFull && !project.noMemory);
     }
 
     @("oneshot_commands reads from config")

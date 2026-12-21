@@ -38,6 +38,7 @@ import mbaete.input : CommandOutcome, ParsedInput, commandHelp, compactDropFlag,
     unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
+import mbaete.memory : loadMemory;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.modelprefs : completionPool, favoriteToggleText, loadPrefs,
     recordRecent, toggleFavorite;
@@ -928,10 +929,18 @@ int main(string[] args)
             return 1;
         }
     }
+    // Auto-memory loads with the instructions, once per run: the notes
+    // from past sessions go into the prompt with the standing note that
+    // keeps them fed. The budgeted pick ranks against the task; without
+    // one it takes the entries in file order.
+    string memoryBlock;
+    const bool memoryEnabled = !opts.noMemory && !cfg.noMemory;
+    if (memoryEnabled)
+        memoryBlock = loadMemory(ctx.baseDir, opts.memoryFull || cfg.memoryFull, task);
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
     auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode,
-        instructions, formatSkillCatalog(skills));
+        instructions, formatSkillCatalog(skills), memoryEnabled, memoryBlock);
     ChatMessage[] messages = [systemChatMessage(systemText)];
     // Snapshot keeps its checkpoint state outside the history; the box lets
     // a restore splice this array in place through dispatch.

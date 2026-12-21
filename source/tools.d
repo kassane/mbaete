@@ -28,6 +28,7 @@ import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.fetch : fetchTool;
 import mbaete.mcp : McpClient, mcpToolPrefix;
+import mbaete.memory : memoryRelPath;
 import mbaete.outline : maxOutlineFiles, outlineTool;
 import mbaete.skills : SkillInfo, activateSkill, skillNames, useSkillToolName;
 import mbaete.snapshot : SnapshotState;
@@ -71,7 +72,6 @@ enum trashMaxAgeSeconds = 7 * 24 * 3600;
 enum trashMaxBytes = 50 * 1024 * 1024;
 enum trashDirName = "trash";
 enum trashIndexName = "index.jsonl";
-enum memoryRelPath = "memory/MEMORY.md";
 enum historyRelPath = "HISTORY.md";
 enum defaultReadPath = ".";
 
