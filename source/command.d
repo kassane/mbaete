@@ -46,8 +46,9 @@ interactive approval flow and cancellation are not ported; the whitelist
 mode still refuses anything not named on the command line.
 +/
 
-/// Timeout ceiling and default, in seconds.
+/// Timeout ceiling, in seconds.
 enum maxTimeout = 7200;
+/// Default timeout, in seconds.
 enum defaultTimeout = 30;
 /// Output returned inline; past this the result spills to a file.
 enum maxInlineOutput = 10 * 1024;
@@ -75,7 +76,9 @@ enum shellPath = "/bin/sh";
 enum readChunkBytes = 4096;
 /// Where a detached run's log lives and how it is named.
 enum backgroundLogPrefix = "bg_";
+/// Extension of a detached run's log file.
 enum backgroundLogSuffix = ".log";
+/// Random hex digits in a detached run's log name.
 enum backgroundLogHexDigits = 12;
 
 /// Detached runs still tracked, reaped whenever a slot count is asked.
@@ -84,7 +87,9 @@ private int[] backgroundPids;
 /// The command tools' names: the shell one decides prefer-shell, the
 /// interpreter one labels its own schema.
 enum runShellToolName = "run_shell_command";
+/// Tool name for the interpreter-run variant.
 enum runPythonToolName = "run_python";
+/// Tool name for the argv-run variant.
 enum runCommandToolName = "run_command";
 
 /// How a normalized call runs: exec an argv vector, or hand a string to sh.
@@ -146,7 +151,7 @@ private bool tryPyInt(const(JSONValue) value, ref long seconds)
 /// number, the reference's clamp_timeout.
 private int clampTimeout(const(JSONValue) value)
 {
-    long seconds;
+    auto seconds = 0L;
     if (!tryPyInt(value, seconds))
         return defaultTimeout;
     return cast(int) max(1L, min(seconds, cast(long) maxTimeout));
@@ -594,7 +599,7 @@ pipe is still open, which happens when a grandchild inherited it.
 private bool drainToEof(int fd, ref string sink, ref size_t retained,
     ref bool truncated, int seconds) @trusted
 {
-    auto deadline = MonoTime.currTime + dur!"seconds"(seconds);
+    const deadline = MonoTime.currTime + dur!"seconds"(seconds);
     while (true)
     {
         const ready = pollFd(fd, maxPollSliceMs);
@@ -673,7 +678,7 @@ private string captureProcess(int pid, int readFd, int timeoutSeconds,
     string status;
     int childReturn = -1;
     long sliceMs = 1;
-    auto deadline = MonoTime.currTime + dur!"seconds"(timeoutSeconds);
+    const deadline = MonoTime.currTime + dur!"seconds"(timeoutSeconds);
 
     while (true)
     {
@@ -688,7 +693,7 @@ private string captureProcess(int pid, int readFd, int timeoutSeconds,
                 eof = true; // the pipe itself failed; wait for the child
         }
 
-        reapBackgrounds();
+        cast(void) reapBackgrounds();
         int statusWord;
         const reaped = waitpid(pid, &statusWord, WNOHANG);
         if (reaped == pid)
@@ -712,7 +717,7 @@ private string captureProcess(int pid, int readFd, int timeoutSeconds,
                 postExitGraceSeconds))
         {
             killTree(pid);
-            drainToEof(readFd, sink, retained, truncated, killDrainSeconds);
+            cast(void) drainToEof(readFd, sink, retained, truncated, killDrainSeconds);
         }
     }
     close(readFd);
@@ -732,7 +737,7 @@ private string captureProcess(int pid, int readFd, int timeoutSeconds,
 
     if (result.length > maxInlineOutput)
     {
-        bool saved;
+        auto saved = false;
         const notice = saveLargeOutput(result, baseDir, null, truncated, "",
             saved);
         // A failed write hands back the capped text with the status line
@@ -1082,7 +1087,7 @@ private string runArgv(const(string[]) argv, bool unrestricted,
                 "error: command must be a bare name, not a path: %s. "
                 ~ "Allowed commands: %s", pyRepr(cmdName),
                 allowedList(resolvedCommands));
-        auto hit = cmdName in resolvedCommands;
+        const hit = cmdName in resolvedCommands;
         if (hit is null)
             return format("error: command %s is not allowed. Allowed commands: %s",
                 pyRepr(cmdName), allowedList(resolvedCommands));
@@ -1183,7 +1188,7 @@ string runPythonCall(const(JSONValue) args, const(ToolContext) ctx)
     auto timeout = argOf(args, "timeout");
     if (timeout !is null)
     {
-        long seconds;
+        auto seconds = 0L;
         if (!tryPyInt(*timeout, seconds))
             return "error: timeout must be an integer";
         timeoutSeconds = cast(int) max(1L, min(seconds, cast(long) maxTimeout));

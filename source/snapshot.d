@@ -19,8 +19,11 @@ import mbaete.tokens : countTokens;
 
 /// Character caps and the injection sentinel, per the tool's docs.
 enum maxLabelLength = 100;
+/// Character cap on a stored checkpoint summary.
 enum maxSummaryLength = 4000;
+/// Completed restores kept for prompt injection.
 enum maxHistory = 10;
+/// Summary excerpt cap in rendered output.
 enum maxSummaryDisplay = 1200;
 /// Character budget for the rendered prompt injection (~1500 tokens).
 enum injectionBudget = 6000;
@@ -32,10 +35,10 @@ enum snapshotRecapPrefix = "[snapshot:";
 private enum collapsedFallbackSummary = "(context collapsed by user)";
 
 /// Sorted so the invalid-action error lists them alphabetically.
-enum validActions = ["cancel", "restore", "save", "status"];
+static immutable validActions = ["cancel", "restore", "save", "status"];
 
 /// Calls of these tools never dirty a snapshot scope.
-enum readOnlyTools = [
+static immutable readOnlyTools = [
     "read_file", "read_multiple_files", "list_files", "grep", "fetch_url",
     "view_image", "think", "todo", "snapshot", "outline", "decide",
 ];
@@ -96,8 +99,11 @@ since the last boundary) is refused unless forced.
 class SnapshotState
 {
     // Explicit checkpoint state, set by save and cleared by restore/cancel.
+    /// Whether an explicit checkpoint is in force.
     bool explicitActive;
+    /// Label given to the explicit checkpoint.
     string explicitLabel;
+    /// tool_call id marking where the explicit scope began.
     string explicitBeginToolCallId;
     /// Index-keyed checkpoint, the REPL's /save: where the scope began and
     /// which conversation generation it was taken against.
@@ -189,7 +195,7 @@ class SnapshotState
         {
             if (box is null)
                 return "error: restore requires access to the message list";
-            auto fv = lookupArg(args, "force");
+            const fv = lookupArg(args, "force");
             const force = fv !is null && fv.type == JSONType.true_;
             return restoreScope(strValue(args, "summary"), box, force, toolCallId);
         }
@@ -467,8 +473,7 @@ class SnapshotState
         JSONValue resp;
         resp["action"] = "status";
         resp["explicit_active"] = explicitActive;
-        JSONValue nullLabel;
-        resp["explicit_label"] = explicitLabel.length ? JSONValue(explicitLabel) : nullLabel;
+        resp["explicit_label"] = explicitLabel.length ? JSONValue(explicitLabel) : JSONValue.init;
         resp["dirty"] = dirty;
         auto names = dirtyTools.keys;
         names.sort();
@@ -497,6 +502,7 @@ class SnapshotState
             dirtyTools[toolName] = true;
     }
 
+    /// Empties the set of tools that dirtied the current scope.
     void resetDirty()
     {
         dirtyTools.clear();

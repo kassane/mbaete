@@ -41,30 +41,30 @@ enum maxDisplayLine = 120;
 enum maxDisplayPrefix = 117;
 
 /// Comment openers the heuristic pass skips.
-private enum commentOpeners = ["#", "//", "/*", "*", "<!--"];
+private static immutable commentOpeners = ["#", "//", "/*", "*", "<!--"];
 
 /// File suffixes a directory survey picks up.
-private enum directorySuffixes = [
+private static immutable directorySuffixes = [
     ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".c", ".h", ".cpp",
     ".java", ".rb", ".zig", ".swift", ".kt", ".md", ".toml", ".sh", ".yaml",
     ".yml",
 ];
 /// Extensionless files a directory survey picks up.
-private enum directoryNames = [
+private static immutable directoryNames = [
     "Makefile", "Dockerfile", "README", "pyproject.toml", "Cargo.toml",
     "package.json",
 ];
 /// Generated files a directory survey never outlines.
-private enum directoryExclude = [
+private static immutable directoryExclude = [
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
     "uv.lock",
 ];
 /// Directories a directory survey never descends into.
-private enum directorySkipDirs = [
+private static immutable directorySkipDirs = [
     "__pycache__", "node_modules", ".git", "target", "dist", "build", ".venv",
 ];
 /// Files listed first when a directory survey orders its selection.
-private enum directoryPriority = [
+private static immutable directoryPriority = [
     "__init__.py", "mod.rs", "lib.rs", "readme.md", "pyproject.toml",
     "cargo.toml", "package.json",
 ];

@@ -14,17 +14,21 @@ enum defaultMaxTurns = 200;
 /// Product name and version; keep versionString in step with dub.json
 /// at every release.
 enum productName = "mbaete";
+/// Version printed by -v/--version.
 enum versionString = "0.4.1";
 
 /// The --commands vocabulary: unrestricted, disabled, approval (not in
 /// this build), or a comma-separated whitelist.
 enum commandsAll = "all";
+/// Disabled: no command is ever executed.
 enum commandsNone = "none";
+/// Approval mode; refused by the parser in this build.
 enum commandsAsk = "ask";
 
 /// Bad command line: main prints the message and exits 1.
 class CliError : Exception
 {
+    /// Usage-error text main prints before exiting 1.
     this(string msg)
     {
         super(msg);
@@ -34,21 +38,31 @@ class CliError : Exception
 /// Everything the flags can override; empty strings mean "keep env/config".
 struct CliOptions
 {
+    /// -h/--help was passed.
     bool helpRequested;
+    /// --repl: run interactively rather than one-shot.
     bool repl;
     /// Allow / and ! command dispatch in one-shot mode.
     bool oneshotCommands;
+    /// Model id overriding env and config.
     string model;
+    /// Provider base URL overriding config.
     string baseUrl;
+    /// API key overriding env and config.
     string apiKey;
     /// Named profile from config (`[profiles.NAME]`); empty = the file's pick.
     string profile;
     /// Print the available profiles and exit.
     bool listProfiles;
+    /// Sampling temperature; NaN leaves config, then provider default.
     double temperature = double.nan; // unset: config, then provider default
+    /// Maximum agent loop iterations.
     uint maxTurns = defaultMaxTurns;
+    /// Size cap in KB for tool output sent to the model.
     uint maxOutputKb = defaultMaxOutputBytes / 1024;
+    /// Default number of lines returned by file reads.
     long maxOutputLines = defaultMaxReadLines;
+    /// Strip leaked thinking markers from answers.
     bool sanitizeThinking;
     /// Skip the response cache even when config enables it.
     bool noCache;
@@ -85,8 +99,11 @@ struct CliOptions
     bool color;
     /// Disable ANSI color on every stream, whatever the terminal says.
     bool noColor;
+    /// Filesystem access mode chosen by --files.
     FilesMode filesMode = FilesMode.sandbox;
+    /// Extra directories granted read/write access.
     string[] addDirs;
+    /// Extra directories granted read-only access.
     string[] addDirRo;
     /// Task text left over after the flags; empty when running interactively.
     string[] positional;
@@ -381,7 +398,7 @@ version (unittest)
         assert(helpText.canFind("--commands MODE"));
         try
         {
-            const ignored = parseCli(["m", "--commands", "ask"]);
+            cast(void) parseCli(["m", "--commands", "ask"]);
             assert(false, "expected CliError for ask");
         }
         catch (CliError)
@@ -426,7 +443,7 @@ version (unittest)
         {
             try
             {
-                const ignored = parseCli(args);
+                cast(void) parseCli(args);
                 assert(false, "expected CliError for " ~ args[1]);
             }
             catch (CliError)

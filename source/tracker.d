@@ -11,6 +11,7 @@ tool already works with, so two spellings of one file compare equal.
 enum writeBeforeReadError = "error: cannot write to an existing file that hasn't been "
     ~ "read first. Use read_file to inspect the current contents before modifying.";
 
+/// Read-before-write guard state: which files the model has read or written.
 class FileAccessTracker
 {
     private bool[string] readFiles;

@@ -29,13 +29,21 @@ checklist/snapshot/goal sections wait for those tools.
 +/
 
 enum continueRelPath = "continue.md";
+/// Byte cap on HISTORY.md; the oldest entries go first.
 enum maxHistoryBytes = 500 * 1024;
+/// Question characters kept on an entry's headline.
 enum historyQuestionChars = 200;
+/// Char cap on the continue.md body.
 enum maxContinueChars = 4000;
+/// Seconds past which a continue file warns but still loads.
 enum continueStaleSeconds = 24 * 3600;
+/// Last-task characters kept in continue.md.
 enum currentTaskChars = 500;
+/// First-task characters kept when they differ from the last.
 enum originalTaskChars = 300;
+/// Tool result characters kept per activity line.
 enum toolPreviewChars = 120;
+/// Activity lines kept in continue.md.
 enum maxActivityEntries = 8;
 
 /// Entries start with this prefix; the trim cuts on its boundaries.
@@ -86,7 +94,7 @@ private void trimHistoryFile(const(string) path, const size_t target)
     size_t from = 0;
     while (true)
     {
-        auto i = indexOf(text[from .. $], historyEntryHeader);
+        const i = indexOf(text[from .. $], historyEntryHeader);
         if (i < 0)
             break;
         auto start = cast(size_t)(from + i);
@@ -174,6 +182,7 @@ private void forgetContinue(const(string) path, bool deleteFile)
 /// Instruction files a run loads at startup: CLAUDE.md carries project
 /// rules, AGENTS.md carries conventions.
 enum claudeFileName = "CLAUDE.md";
+/// The AGENTS.md name instruction discovery looks for.
 enum agentsFileName = "AGENTS.md";
 /// Cross-agent conventions directory under the home directory, shared
 /// with other coding agents.
@@ -181,11 +190,13 @@ enum globalAgentsDirName = ".agents";
 /// Wrappers the instruction text arrives in: project rules stay apart
 /// from shared conventions.
 enum projectInstructionsTag = "project-instructions";
+/// Wrapper tag the shared AGENTS.md block arrives in.
 enum agentInstructionsTag = "agent-instructions";
 /// Read caps bound memory, not content: a file over a cap is refused
 /// whole, never handed over as a plausible-looking prefix. Half a rule
 /// set still reads like a whole one.
 enum maxInstructionFileBytes = 1024 * 1024;
+/// Combined byte cap over every instruction file in one run.
 enum maxInstructionTotalBytes = 4 * 1024 * 1024;
 
 /// Who an instruction file speaks for.
@@ -204,7 +215,7 @@ enum InstructionKind
 
 /// Loading order of AGENTS.md files: earlier owners keep their room
 /// first, so personal habits cannot eat the project's rules.
-enum instructionScopeOrder =
+static immutable instructionScopeOrder =
     [InstructionScope.user, InstructionScope.global, InstructionScope.project];
 
 /// The one separator this runtime runs on.
@@ -218,9 +229,13 @@ private enum commentPatternFlags = "gs";
 /// One instruction file that was read completely.
 struct InstructionSource
 {
+    /// Path the file was read from.
     string path;
+    /// Which tier owns the file.
     InstructionScope owner;
+    /// File type, picked by the discovery rules.
     InstructionKind kind;
+    /// Whole file contents, comment-stripped.
     string text;
 }
 
@@ -228,8 +243,11 @@ struct InstructionSource
 /// could not be read at all are reported and treated as absent.
 struct InstructionSet
 {
+    /// Files that were read, in load order.
     InstructionSource[] sources;
+    /// Paths that failed to read.
     string[] skipped;
+    /// Rendered block for the system prompt.
     string text;
 }
 
@@ -237,6 +255,7 @@ struct InstructionSet
 /// the first model call, naming every file that is too big.
 class InstructionLoadError : Exception
 {
+    /// Names the files that cannot be admitted.
     this(string msg)
     {
         super(msg);
@@ -440,7 +459,9 @@ private enum conventionsHeading = "## Conventions";
 /// What a `/remember` tells the user, and whether the file changed.
 struct RememberResult
 {
+    /// Line shown to the user.
     string message;
+    /// Whether the operation failed.
     bool isError;
 }
 
@@ -619,7 +640,7 @@ private string buildContinue(const(ChatMessage)[] messages)
     {
         if (msg.role != "user")
             continue;
-        auto text = textOf(msg).strip;
+        const text = textOf(msg).strip;
         if (!text.length)
             continue;
         if (!firstTask.length)
@@ -814,7 +835,7 @@ version (unittest)
         mkdirRecurse(root);
         const agents = buildPath(root, agentsFileName);
         write(agents, "hidden rules\n");
-        chmod(&(agents ~ "\0")[0], 0);
+        cast(void) chmod(&(agents ~ "\0")[0], 0);
         const set = loadInstructions(root, "", root);
         assert(set.sources.length == 0);
         assert(set.skipped.length == 1);
@@ -942,7 +963,7 @@ version (unittest)
         assert(written.canFind("called `grep`"));
         assert(written.canFind("hit line second line"));
 
-        auto loaded = loadContinue(dir);
+        const loaded = loadContinue(dir);
         assert(loaded == written);
         assert(!exists(path));
         assert(loadContinue(dir) is null);
@@ -955,7 +976,7 @@ version (unittest)
         foreach (_; 0 .. 9000)
             huge ~= 't';
         ChatMessage[] messages = [userChatMessage(huge)];
-        auto content = buildContinue(messages);
+        const content = buildContinue(messages);
         assert(content.length <= maxContinueChars);
     }
 
@@ -987,7 +1008,7 @@ version (unittest)
         auto tmp = scratchDir();
         scope (exit)
             removeScratch(tmp);
-        auto said = rememberConvention(tmp, "always run dub test");
+        const said = rememberConvention(tmp, "always run dub test");
         assert(!said.isError);
         assert(said.message == "Created AGENTS.md with: always run dub test");
         const text = readText(buildPath(tmp, agentsFileName));
@@ -1003,7 +1024,7 @@ version (unittest)
             removeScratch(tmp);
         const path = buildPath(tmp, agentsFileName);
         write(path, "## Conventions\n\n- use ldc2\n\n## License\nApache-2.0\n");
-        auto said = rememberConvention(tmp, "commit each slice");
+        const said = rememberConvention(tmp, "commit each slice");
         assert(!said.isError);
         assert(said.message == "Added to AGENTS.md: commit each slice");
         const text = readText(path);
@@ -1020,7 +1041,7 @@ version (unittest)
             removeScratch(tmp);
         const path = buildPath(tmp, agentsFileName);
         write(path, "## Conventions\n- old fact");
-        auto said = rememberConvention(tmp, "new fact");
+        const said = rememberConvention(tmp, "new fact");
         assert(!said.isError);
         assert(readText(path) == "## Conventions\n- old fact\n- new fact\n");
     }
@@ -1033,7 +1054,7 @@ version (unittest)
             removeScratch(tmp);
         const path = buildPath(tmp, agentsFileName);
         write(path, "## Conventions\n\n- Use  LDC2\n");
-        auto said = rememberConvention(tmp, "use ldc2");
+        const said = rememberConvention(tmp, "use ldc2");
         assert(!said.isError);
         assert(said.message == "Already in AGENTS.md, skipping.");
         assert(readText(path) == "## Conventions\n\n- Use  LDC2\n",
@@ -1048,7 +1069,7 @@ version (unittest)
             removeScratch(tmp);
         const path = buildPath(tmp, agentsFileName);
         write(path, "just a note\n");
-        auto said = rememberConvention(tmp, "keep notes short");
+        const said = rememberConvention(tmp, "keep notes short");
         assert(!said.isError);
         const text = readText(path);
         assert(text.canFind("just a note"));
@@ -1061,7 +1082,7 @@ version (unittest)
         auto tmp = scratchDir();
         scope (exit)
             removeScratch(tmp);
-        auto said = rememberConvention(tmp, "  -  ");
+        const said = rememberConvention(tmp, "  -  ");
         assert(said.isError);
         assert(said.message == "usage: /remember <fact>");
     }

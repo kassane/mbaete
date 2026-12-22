@@ -42,13 +42,21 @@ enum ThoughtMode
 /// One recorded step; 0/empty mark fields the step did not carry.
 struct ThoughtEntry
 {
+    /// The step text.
     string thought;
+    /// 1-based step index.
     long thoughtNumber;
+    /// Claimed step total, 0 when unset.
     long totalThoughts;
+    /// Whether the model plans another step.
     bool nextThoughtNeeded;
+    /// Set when this step revises an earlier one.
     bool isRevision;
+    /// Step this revision replaces.
     long revisesThought;
+    /// Step this branch forks from.
     long branchFromThought;
+    /// Branch label.
     string branchId;
 }
 
@@ -68,6 +76,7 @@ private struct ThoughtArgs
 /// Session state behind the think tool.
 class ThinkingState
 {
+    /// Recorded steps, oldest first.
     ThoughtEntry[] history;
     /// Branch labels in insertion order; the steps live in history.
     string[] branchIds;
@@ -111,7 +120,7 @@ class ThinkingState
     /// options stay unset, present ones must carry the right type.
     private string parseThought(const(JSONValue) args, ref ThoughtArgs a)
     {
-        auto vt = argOf(args, "thought");
+        const vt = argOf(args, "thought");
         if (vt !is null)
         {
             if (vt.type != JSONType.string)
@@ -129,7 +138,7 @@ class ThinkingState
             return err;
         if (auto err = optLong(args, "branch_from_thought", a.branchFromThought))
             return err;
-        auto vb = argOf(args, "branch_id");
+        const vb = argOf(args, "branch_id");
         if (vb !is null && vb.type != JSONType.null_)
         {
             if (vb.type != JSONType.string)
@@ -144,7 +153,7 @@ class ThinkingState
     {
         const thought = cutValid(a.thought, maxThoughtLength);
 
-        long thoughtNumber = a.thoughtNumber.isNull
+        const thoughtNumber = a.thoughtNumber.isNull
             ? history.length + 1 : a.thoughtNumber.get;
         long totalThoughts;
         if (!a.totalThoughts.isNull)
@@ -268,7 +277,7 @@ class ThinkingState
 /// The mode the fields ask for, before the empty-history downgrade.
 private ThoughtMode inferMode(const(JSONValue) args)
 {
-    auto vm = argOf(args, "mode");
+    const vm = argOf(args, "mode");
     if (vm !is null && vm.type != JSONType.null_)
     {
         if (vm.type == JSONType.string)
@@ -281,7 +290,7 @@ private ThoughtMode inferMode(const(JSONValue) args)
         // Unknown or non-string: stray fields must not drive validation.
         return ThoughtMode.fresh;
     }
-    auto vis = argOf(args, "is_revision");
+    const vis = argOf(args, "is_revision");
     if (vis !is null && vis.type == JSONType.true_)
         return ThoughtMode.revision;
     if (vis !is null && vis.type == JSONType.false_)
@@ -311,7 +320,7 @@ private string optLong(const(JSONValue) args, const(string) key,
     auto v = argOf(args, key);
     if (v is null || v.type == JSONType.null_)
         return null;
-    long n;
+    auto n = 0L;
     if (auto err = coerceInt(*v, key, n))
         return err;
     dst = n;
@@ -322,7 +331,7 @@ private string optLong(const(JSONValue) args, const(string) key,
 private string optBool(const(JSONValue) args, const(string) key,
     ref Nullable!bool dst)
 {
-    auto v = argOf(args, key);
+    const v = argOf(args, key);
     if (v is null || v.type == JSONType.null_)
         return null;
     if (v.type != JSONType.true_ && v.type != JSONType.false_)
@@ -457,7 +466,7 @@ version (unittest)
         auto state = new ThinkingState;
         foreach (i; 0 .. maxHistory)
             state.process(parseJSON(`{"thought":"x"}`));
-        auto full = state.process(parseJSON(`{"thought":"y"}`));
+        const full = state.process(parseJSON(`{"thought":"y"}`));
         assert(full == "error: thinking history full (200 steps max)");
     }
 

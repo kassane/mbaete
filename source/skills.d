@@ -28,19 +28,26 @@ here is always a static document.
 /// Body, description and name caps: a skill stays a catalog line plus a
 /// bounded body, never an unbounded prompt.
 enum size_t maxSkillBodyChars = 20_000;
+/// Catalog line cap for a skill description.
 enum size_t maxSkillDescriptionChars = 1024;
+/// Name cap for a skill directory.
 enum size_t maxSkillNameChars = 64;
 /// Supporting files listed when a skill activates.
 enum size_t maxSkillFiles = 50;
 /// Levels scanned under an extra or global directory before giving up.
 enum uint maxSkillScanDepth = 3;
 
+/// File name a skill directory must carry.
 enum skillFileName = "SKILL.md";
+/// Directory name holding the discovered skills.
 enum skillsDirName = "skills";
+/// Directory name of the extra skill source.
 enum agentsDirName = ".agents";
 /// The staging area under the config dir; never discovered.
 enum libraryDirName = "library";
+/// Tool name of the skill activation tool.
 enum useSkillToolName = "use_skill";
+/// Marker that opens a `$name` skill mention.
 enum skillMentionMarker = '$';
 
 /// One discovered skill: what the catalog shows and where the body lives.
@@ -55,9 +62,13 @@ struct SkillInfo
 /// Parsed SKILL.md frontmatter; `error` is empty when it is usable.
 struct Frontmatter
 {
+    /// Frontmatter `name` value.
     string name;
+    /// Frontmatter `description` value.
     string description;
+    /// Skill body after the frontmatter block.
     string body;
+    /// Parse failure message; empty when usable.
     string error;
 }
 
@@ -183,7 +194,7 @@ Frontmatter parseFrontmatter(string text)
                 result.error = format("missing closing %s for %s", quote, key);
                 return result;
             }
-            if (closeIdx != inner.length - 1)
+            if (closeIdx + 1 != inner.length)
             {
                 result.error = format("trailing content after closing %s for %s", quote, key);
                 return result;
@@ -241,10 +252,10 @@ private bool nameShape(const(string) name)
         return false;
     foreach (i, c; name)
     {
-        const alnum = c >= 'a' && c <= 'z' || c >= '0' && c <= '9';
+        const alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
         if (c == '-')
         {
-            if (i == 0 || i == name.length - 1)
+            if (i == 0 || i + 1 == name.length)
                 return false;
             continue;
         }
@@ -651,7 +662,7 @@ private size_t mentionEnd(const(string) text, size_t pos)
 
 private bool isNameStart(const char c)
 {
-    return c >= 'a' && c <= 'z' || c >= '0' && c <= '9';
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
 private bool isNameChar(const char c)

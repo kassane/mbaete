@@ -1,7 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.edit;
 
-import std.algorithm : sort;
+import std.algorithm : sort, swap;
 import std.array : appender, join, replace;
 import std.format : format;
 import std.string : indexOf, lastIndexOf, strip;
@@ -17,13 +17,16 @@ offsets into UTF-8 content.
 /// Byte span [start, end) of one match.
 struct Span
 {
+    /// Inclusive start byte offset.
     size_t start;
+    /// Exclusive end byte offset.
     size_t end;
 }
 
 /// One edit refusal; the tool layer renders it as an error result.
 class EditError : Exception
 {
+    /// Wraps the refusal message shown to the model.
     this(string msg)
     {
         super(msg);
@@ -90,7 +93,7 @@ string[] splitByNewline(scope const(char)[] text)
     size_t start = 0;
     while (true)
     {
-        auto rel = text[start .. $].indexOf('\n');
+        const rel = text[start .. $].indexOf('\n');
         if (rel < 0)
             break;
         auto idx = start + cast(size_t) rel;
@@ -134,7 +137,7 @@ private Span[] exactMatchSpans(scope const(char)[] content, scope const(char)[] 
     size_t pos = 0;
     while (pos <= content.length)
     {
-        auto rel = content[pos .. $].indexOf(oldString);
+        const rel = content[pos .. $].indexOf(oldString);
         if (rel < 0)
             break;
         auto idx = pos + cast(size_t) rel;
@@ -183,7 +186,7 @@ private Span[] fuzzyMatchSpans(scope const(char)[] content, scope const(char)[] 
         foreach (j; 0 .. preppedOld.length)
         {
             auto stripped = contentLines[i + j].strip;
-            auto p = normalize ? normalizeUnicode(stripped) : stripped.idup;
+            const p = normalize ? normalizeUnicode(stripped) : stripped.idup;
             if (p != preppedOld[j])
             {
                 all = false;
@@ -246,7 +249,7 @@ private Span[] replaceAllExactSpans(scope const(char)[] content,
     size_t i = 0;
     while (i <= content.length)
     {
-        auto rel = content[i .. $].indexOf(oldString);
+        const rel = content[i .. $].indexOf(oldString);
         if (rel < 0)
             break;
         auto idx = i + cast(size_t) rel;
@@ -297,7 +300,7 @@ private string replaceAllFuzzy(string result, scope const(Span)[] spans,
 /// silently keep the unseen rest of the line.
 private long clippedLineAt(scope const(char)[] content, scope const(Span) span, size_t cap)
 {
-    auto lineStart = charBack(content, span.end, cap);
+    const lineStart = charBack(content, span.end, cap);
     if (lineStart < 0 || lineStart < cast(long) span.start)
         return -1;
     auto startIdx = cast(size_t) lineStart;
@@ -422,8 +425,8 @@ private string truncateDisplay(scope const(char)[] s, size_t cap = closestDispla
 /// repr-style quoting so snippets read like the file text a model copied.
 private string pyRepr(scope const(char)[] s)
 {
-    auto hasSq = s.indexOf('\'') >= 0;
-    auto hasDq = s.indexOf('"') >= 0;
+    const hasSq = s.indexOf('\'') >= 0;
+    const hasDq = s.indexOf('"') >= 0;
     char q = hasSq && !hasDq ? '"' : '\'';
     string r;
     r ~= q;
@@ -445,9 +448,9 @@ private string pyRepr(scope const(char)[] s)
 
 private string lineSnippetAt(scope const(char)[] content, size_t offset, size_t cap = snippetDisplayCap)
 {
-    auto pre = content[0 .. offset].lastIndexOf('\n');
+    const pre = content[0 .. offset].lastIndexOf('\n');
     auto start = pre < 0 ? 0 : cast(size_t) pre + 1;
-    auto post = content[offset .. $].indexOf('\n');
+    const post = content[offset .. $].indexOf('\n');
     auto end = post < 0 ? content.length : offset + cast(size_t) post;
     return truncateDisplay(content[start .. end], cap);
 }
@@ -464,7 +467,7 @@ private double similarityOf(T)(scope const(T)[] a, scope const(T)[] b, double th
 {
     if (!a.length || !b.length)
         return a.length == b.length ? 1.0 : -1.0;
-    auto small = a.length < b.length ? a.length : b.length;
+    const small = a.length < b.length ? a.length : b.length;
     auto large = a.length < b.length ? b.length : a.length;
     size_t[T] counts;
     foreach (x; a)
@@ -497,16 +500,14 @@ private size_t levenshtein(T)(scope const(T)[] a, scope const(T)[] b)
         cur[0] = i;
         foreach (j; 1 .. b.length + 1)
         {
-            auto cost = a[i - 1] == b[j - 1] ? 0 : 1;
-            auto del = prev[j] + 1;
-            auto ins = cur[j - 1] + 1;
-            auto sub = prev[j - 1] + cost;
-            auto best = del < ins ? del : ins;
+            const cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            const del = prev[j] + 1;
+            const ins = cur[j - 1] + 1;
+            const sub = prev[j - 1] + cost;
+            const best = del < ins ? del : ins;
             cur[j] = best < sub ? best : sub;
         }
-        auto swap = prev;
-        prev = cur;
-        cur = swap;
+        swap(prev, cur);
     }
     return prev[b.length];
 }
@@ -544,7 +545,7 @@ private bool closestMatch(scope const(char)[] oldString, scope const(char)[] con
             auto stripped = line.strip;
             if (!stripped.length)
                 continue;
-            auto sim = similarityOf(strippedOld[0], stripped, closestRatioThreshold);
+            const sim = similarityOf(strippedOld[0], stripped, closestRatioThreshold);
             if (sim >= closestRatioThreshold && sim > best)
             {
                 best = sim;
@@ -560,7 +561,7 @@ private bool closestMatch(scope const(char)[] oldString, scope const(char)[] con
             strippedContent ~= l.strip.idup;
         foreach (i; 0 .. contentLines.length - windowSize + 1)
         {
-            auto sim = similarityOf(strippedOld, strippedContent[i .. i + windowSize],
+            const sim = similarityOf(strippedOld, strippedContent[i .. i + windowSize],
                 closestRatioThreshold);
             if (sim >= closestRatioThreshold && sim > best)
             {
@@ -580,7 +581,7 @@ private string formatClosestMatchBlock(scope const(char)[] oldString, scope cons
 {
     size_t startLine;
     string[] window;
-    double ratio;
+    auto ratio = 0.0;
     if (!closestMatch(oldString, content, startLine, window, ratio))
         return "";
     auto oldLines = splitByNewline(oldString);
@@ -671,7 +672,8 @@ private Selection selectSpans(scope const(char)[] content, scope const(char)[] o
         if (extra > 0)
             snippetBlock ~= format("\n  ... and %s more", extra);
         throw new EditError(format(
-                "multiple matches (%s found); add line_number from read_file to target one match, or set replace_all=true.%s",
+                "multiple matches (%s found); add line_number from read_file to "
+                    ~ "target one match, or set replace_all=true.%s",
                 spans.length, snippetBlock));
     }
 
@@ -681,7 +683,8 @@ private Selection selectSpans(scope const(char)[] content, scope const(char)[] o
 
     if (hasLine && anyCandidatesFound)
         throw new EditError(format(
-                "no match at line %s; matches found at lines %s. Pass one of those line numbers, or reread the section.",
+                "no match at line %s; matches found at lines %s. Pass one of those "
+                    ~ "line numbers, or reread the section.",
                 lineNumber, formatCandidateLines(allCandidateLines)));
 
     enum base = "old_string not found. The file's whitespace, casing, or punctuation "

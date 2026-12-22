@@ -45,8 +45,11 @@ model. Refusals come back as `error: ...` strings, never exceptions.
 +/
 
 enum defaultMaxOutputBytes = 50 * 1024;
+/// Default cap on read_file lines when --max-output-lines is absent.
 enum defaultMaxReadLines = 2000;
+/// Longest line read_file prints before it is cut off.
 enum maxLineLength = 2000;
+/// Bytes read from the head to decide whether a file is binary.
 enum binaryCheckBytes = 8 * 1024;
 /// Extensions view_image accepts, mapped to the MIME type it stashes.
 immutable string[string] imageMime = [
@@ -57,22 +60,36 @@ immutable string[string] imageMime = [
 enum maxImageBytes = 20 * 1024 * 1024;
 /// Text an injected image turn carries, with or without a question.
 enum imageSyntheticPrefix = "[image]";
+/// Question asked when a batch of stashed images carries none.
 enum imageDefaultQuestion = "Describe and analyze the attached image(s).";
 /// One read_multiple_files call may request at most this many entries.
 enum maxReadFiles = 20;
+/// Hex characters kept from a file's SHA-256 checksum.
 enum checkSumHexLen = 8;
+/// Rows list_files returns at most.
 enum maxListResults = 100;
+/// Directory entries list_files walks before it stops.
 enum maxListWalkEntries = 20_000;
+/// Matches grep reports at most.
 enum maxGrepMatches = 100;
+/// Files grep scans at most.
 enum maxGrepFiles = 20_000;
+/// Context lines grep shows around a match.
 enum maxGrepContextLines = 100;
+/// Longest grep line considered before it is skipped.
 enum maxGrepLineChars = 8 * 1024 * 1024;
 
+/// Seconds a trashed file survives before it is swept.
 enum trashMaxAgeSeconds = 7 * 24 * 3600;
+/// Bytes the trash holds before the oldest entries are dropped.
 enum trashMaxBytes = 50 * 1024 * 1024;
+/// Directory the trash writes to, inside the runtime directory.
 enum trashDirName = "trash";
+/// Index file recording what the trash holds.
 enum trashIndexName = "index.jsonl";
+/// Transcript file a session appends to, relative to the project root.
 enum historyRelPath = "HISTORY.md";
+/// Path read_file resolves against when no argument names one.
 enum defaultReadPath = ".";
 
 /// Which files a tool call may touch.
@@ -86,24 +103,24 @@ enum FilesMode
 /// One image view_image stashed, waiting for the next turn's request.
 struct StashedImage
 {
-    string dataUrl;
-    string question;
+    string dataUrl; /// Image as a data URL.
+    string question; /// Question asked with it, or null.
 }
 
 /// Images view_image has loaded and the loop has not attached yet.
 class ImageStash
 {
-    StashedImage[] items;
+    StashedImage[] items; /// Stashed images, oldest first.
 }
 
 /// Everything a tool call needs beyond its arguments: where paths resolve
 /// against and which roots are reachable.
 struct ToolContext
 {
-    string baseDir;
-    FilesMode mode = FilesMode.sandbox;
-    string[] extraReadRoots;
-    string[] extraWriteRoots;
+    string baseDir; /// Directory relative paths resolve against.
+    FilesMode mode = FilesMode.sandbox; /// Which roots the sandbox grants.
+    string[] extraReadRoots; /// Additional roots readable beyond baseDir.
+    string[] extraWriteRoots; /// Additional roots writable beyond baseDir.
     /// Byte cap per tool result; --max-output-kb sets it.
     size_t maxOutputBytes = defaultMaxOutputBytes;
     /// Default read_file line window; --max-output-lines sets it.
@@ -203,6 +220,7 @@ SummaryState summariesOf(const(ToolContext) ctx) @trusted
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
 class PathError : Exception
 {
+    /// Stores the message the callers render.
     this(string msg)
     {
         super(msg);
@@ -346,13 +364,13 @@ string realPathOf(const(string) path)
 }
 
 /// Path containment at a component boundary: "/baseball" is not inside "/base".
-bool within(const(string) path, const(string) root)
+bool within(const(string) path, const(string) rootDir)
 {
-    if (path == root)
+    if (path == rootDir)
         return true;
-    if (root == "/")
+    if (rootDir == "/")
         return path.startsWith("/");
-    return path.startsWith(root ~ "/");
+    return path.startsWith(rootDir ~ "/");
 }
 
 /++
@@ -519,6 +537,7 @@ private string runtimeFile(const(string) baseDir, const(string) rel)
     return realPathOf(buildPath(realPathOf(baseDir), runtimeDirName, rel));
 }
 
+/// Whether a JSON value counts as true: non-null, non-false, non-empty, non-zero.
 bool isTruthy(const(JSONValue) v)
 {
     final switch (v.type)
@@ -594,7 +613,7 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
         bool truncated;
         foreach (name; names)
         {
-            auto encoded = name.length + 1;
+            const encoded = name.length + 1;
             if (bytes + encoded > ctx.maxOutputBytes)
             {
                 truncated = true;
@@ -664,7 +683,7 @@ string readFile(const(string) filePath, const(ToolContext) ctx,
     foreach (i, line; selected)
     {
         auto numbered = format("%s: %s", sliceStart + i + 1, clipLine(line));
-        auto encoded = numbered.length + 1;
+        const encoded = numbered.length + 1;
         if (bytes + encoded > ctx.maxOutputBytes)
             break;
         emitted ~= numbered;
@@ -760,12 +779,12 @@ private ReadParts splitReadResult(const(string) result)
             p.truncated = true;
             // Digits only, the way the reference's offset=(\d+) reads it:
             // the trailer continues with " to continue" after the number.
-            auto at = last.indexOf("offset=");
+            const at = last.indexOf("offset=");
             if (at >= 0)
             {
                 auto from = at + "offset=".length;
                 auto to = from;
-                while (to < last.length - 1 && isDigit(last[to]))
+                while (to + 1 < last.length && isDigit(last[to]))
                     ++to;
                 p.nextOffset = last[from .. to];
             }
@@ -847,8 +866,10 @@ private string readOneEntry(const(JSONValue) entry, size_t index,
             typeErr("read_multiple_files", "file_path", "a string"),
             false, null, null);
 
-    long offset, limit, tailLines;
-    bool hasTail;
+    auto offset = 0L;
+    auto limit = 0L;
+    auto tailLines = 0L;
+    auto hasTail = false;
     if (auto err = parseReadRequest(entry, ctx, offset, limit, hasTail, tailLines))
         return buildReadSection(title, "error",
             formatReadRequest(offset, limit, false, 0), err, false, null, null);
@@ -915,10 +936,10 @@ private string readFiles(const(JSONValue) args, const(ToolContext) ctx)
     size_t skipped, totalBytes;
     foreach (i, entry; entries)
     {
-        bool ok;
+        auto ok = false;
         FileAccessTracker staged;
         auto section = readOneEntry(entry, i, ctx, ok, staged);
-        auto sectionBytes = section.length + 2;
+        const sectionBytes = section.length + 2;
         if (totalBytes + sectionBytes > ctx.maxOutputBytes && sections.length)
         {
             skipped = entries.length - i;
@@ -1216,7 +1237,7 @@ string editFile(const(string) filePath, const(string) oldString,
         return format("error: edit_file: %s is not valid UTF-8 text; edit_file only "
                 ~ "handles text files: %s", filePath, e.msg);
 
-    auto crlf = isPureCrlf(content);
+    const crlf = isPureCrlf(content);
     if (crlf)
         content = replace(content, "\r\n", "\n");
 
@@ -1295,7 +1316,7 @@ private void cleanupTrash(const(string) baseDir, const(string) exclude = "")
         string name;
     }
 
-    auto now = Clock.currTime().toUnixTime();
+    const now = Clock.currTime().toUnixTime();
     Entry[] entries;
     foreach (e; dirEntries(trashRoot, SpanMode.shallow))
     {
@@ -1524,8 +1545,8 @@ string listFiles(const(string) pattern, const(string) path, const(ToolContext) c
     matched.sort!((a, b) => a.mtime != b.mtime ? a.mtime > b.mtime : a.order < b.order);
 
     auto totalMatched = matched.length;
-    auto countTruncated = totalMatched > maxListResults;
-    auto take = countTruncated ? maxListResults : totalMatched;
+    const countTruncated = totalMatched > maxListResults;
+    const take = countTruncated ? maxListResults : totalMatched;
     string[] emitted;
     size_t bytes;
     bool byteTruncated;
@@ -1533,7 +1554,7 @@ string listFiles(const(string) pattern, const(string) path, const(ToolContext) c
     {
         auto rel = within(matched[i].path, base)
             ? relativePath(matched[i].path, base) : matched[i].path;
-        auto encoded = rel.length + 1;
+        const encoded = rel.length + 1;
         if (bytes + encoded > ctx.maxOutputBytes)
         {
             byteTruncated = true;
@@ -1615,7 +1636,7 @@ private GrepFileResult grepFile(const(string) path, const(Regex!char) re,
             }
             validate(line); // invalid UTF-8 skips the whole file
 
-            auto matched = !matchFirst(line, re).empty;
+            const matched = !matchFirst(line, re).empty;
             if (matched)
                 ++res.count;
             auto shown = clipLine(line);
@@ -1629,7 +1650,7 @@ private GrepFileResult grepFile(const(string) path, const(Regex!char) re,
                     <= cast(long)(
                         blocks[$ - 1].entries[$ - 1].lineNo + 1))
                 {
-                    auto prevEnd = blocks[$ - 1].entries[$ - 1].lineNo;
+                    const prevEnd = blocks[$ - 1].entries[$ - 1].lineNo;
                     foreach (ctxE; before)
                         if (ctxE.lineNo > prevEnd)
                             blocks[$ - 1].entries ~= ctxE;
@@ -1686,7 +1707,8 @@ private void offerTop(ref FileCandidate[] top, FileCandidate c)
     if (top.length < maxGrepFiles)
     {
         top ~= c;
-        auto i = top.length - 1;
+        const topLen = top.length;
+        auto i = topLen - 1;
         while (i > 0 && betterCandidate(top[i], top[i - 1]))
         {
             top[i] = top[i - 1];
@@ -1698,10 +1720,11 @@ private void offerTop(ref FileCandidate[] top, FileCandidate c)
     if (!betterCandidate(c, top[$ - 1]))
         return;
     top[$ - 1] = c;
-    auto i = top.length - 1;
+    const topLen = top.length;
+    auto i = topLen - 1;
     while (i > 0 && betterCandidate(top[i], top[i - 1]))
     {
-        auto swap = top[i];
+        const swap = top[i];
         top[i] = top[i - 1];
         top[i - 1] = swap;
         --i;
@@ -1853,9 +1876,9 @@ string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
 
     foreach (g; grouped)
     {
-        auto rel = within(g.path, base) ? relativePath(g.path, base) : g.path;
+        const rel = within(g.path, base) ? relativePath(g.path, base) : g.path;
         auto fileHeader = "\n" ~ rel ~ ":";
-        auto encoded = fileHeader.length + 1;
+        const encoded = fileHeader.length + 1;
         if (bytes + encoded > ctx.maxOutputBytes)
         {
             byteTruncated = true;
@@ -1880,7 +1903,7 @@ string grep(const(string) pattern, const(string) path, const(ToolContext) ctx,
             {
                 auto marker = contextLines > 0 && e.isMatch ? "  <<<" : "";
                 auto entryLine = format("  Line %s: %s%s", e.lineNo, e.text, marker);
-                auto entryBytes = entryLine.length + 1;
+                const entryBytes = entryLine.length + 1;
                 if (bytes + entryBytes > ctx.maxOutputBytes)
                 {
                     byteTruncated = true;
@@ -1998,7 +2021,7 @@ private string parseReadRequest(const(JSONValue) args, const(ToolContext) ctx,
         tailVal = vt;
     else
     {
-        auto va = argOf(args, "tail");
+        const va = argOf(args, "tail");
         if (va !is null && va.type != JSONType.null_)
             tailVal = va;
     }
@@ -2043,7 +2066,7 @@ string typeErr(const(string) name, const(string) key, const(string) expected)
 private string requireStr(const(JSONValue) args, const(string) name,
     const(string) key, out string value)
 {
-    auto v = argOf(args, key);
+    const v = argOf(args, key);
     if (v is null)
         return missingArg(name, key);
     if (v.type != JSONType.string)
@@ -2137,7 +2160,10 @@ private JSONValue params(JSONValue[string] properties, const(string)[] required)
 /// at maxReadFiles entries.
 private JSONValue batchFilesProp(long readLimit)
 {
-    JSONValue item = params([
+    JSONValue v;
+    v["type"] = "array";
+    v["description"] = "List of file read requests.";
+    v["items"] = params([
         "file_path": strProp("Path to the file to read."),
         "offset": intProp("1-based line number to start from. Defaults to 1.", 1),
         "limit": intProp(format("Maximum number of lines to return. Defaults to %s.",
@@ -2146,10 +2172,6 @@ private JSONValue batchFilesProp(long readLimit)
             "Number of lines to return from the end of the file. Mutually exclusive "
                 ~ "with offset; pass at most one of the two.", noBound, 1),
     ], ["file_path"]);
-    JSONValue v;
-    v["type"] = "array";
-    v["description"] = "List of file read requests.";
-    v["items"] = item;
     v["maxItems"] = JSONValue(maxReadFiles);
     return v;
 }
@@ -2449,16 +2471,15 @@ JSONValue toolSchemas(long readLimit = defaultMaxReadLines,
 /// The outline `files` property: one {file_path, depth?} object per entry.
 private JSONValue outlineFilesProp()
 {
-    JSONValue item = params([
-        "file_path": strProp("Path to a file or directory to outline."),
-        "depth": intProp("Per-file nesting depth override.", noBound, 1, 3),
-    ], ["file_path"]);
     JSONValue v;
     v["type"] = "array";
     v["description"] = format(
         "List of files or directories to outline (batch mode, max %s).",
         maxOutlineFiles);
-    v["items"] = item;
+    v["items"] = params([
+        "file_path": strProp("Path to a file or directory to outline."),
+        "depth": intProp("Per-file nesting depth override.", noBound, 1, 3),
+    ], ["file_path"]);
     v["maxItems"] = JSONValue(maxOutlineFiles);
     return v;
 }
@@ -2512,6 +2533,7 @@ private JSONValue useSkillTool(const(SkillInfo[string]) catalog)
 enum shellGateError = "error: run_shell_command is not available in this "
     ~ "session. Use run_command with an array of strings, or enable "
     ~ "--commands all.";
+/// Why `run_python` is off the session: it needs unrestricted commands.
 enum pythonGateError = "error: run_python tool is not available in this "
     ~ "session. Enable --commands all (or --yolo) to allow arbitrary code "
     ~ "execution.";
@@ -2628,8 +2650,10 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
     case "read_file":
         // The reference coerces the integers before it touches file_path,
         // so a bad offset reports itself even when the path is missing.
-        long offset, limit, tailLines;
-        bool hasTail;
+        auto offset = 0L;
+        auto limit = 0L;
+        auto tailLines = 0L;
+        auto hasTail = false;
         if (auto err = parseReadRequest(args, ctx, offset, limit, hasTail, tailLines))
             return err;
         string filePath;
@@ -2645,8 +2669,8 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         if (auto err = requireStr(args, name, "file_path", filePath))
             return err;
         auto c = argOf(args, "content");
-        bool hasContent = c !is null && c.type != JSONType.null_;
-        auto mv = argOf(args, "move_from");
+        auto hasContent = c !is null && c.type != JSONType.null_;
+        const mv = argOf(args, "move_from");
         string moveFrom;
         if (mv !is null && mv.type != JSONType.null_)
         {
@@ -2665,14 +2689,14 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         if (auto err = requireStr(args, name, "new_string", newString))
             return err;
         auto ra = argOf(args, "replace_all");
-        bool replaceAll = ra !is null && isTruthy(*ra);
-        long lineNumber = 0;
+        auto replaceAll = ra !is null && isTruthy(*ra);
+        auto lineNumber = 0L;
         auto ln = argOf(args, "line_number");
         if (ln !is null && ln.type != JSONType.null_)
             if (auto err = coerceInt(*ln, "line_number", lineNumber))
                 return err;
         string checksum;
-        auto cs = argOf(args, "checksum");
+        const cs = argOf(args, "checksum");
         if (cs !is null && cs.type == JSONType.string)
             checksum = cs.str;
         return editFile(filePath, oldString, newString, ctx, replaceAll, lineNumber, checksum);
@@ -2697,8 +2721,8 @@ private string dispatchCall(const(string) name, const(JSONValue) args,
         auto path = optionalStr(args, "path", defaultReadPath);
         auto include = optionalStr(args, "include", "");
         auto ci = argOf(args, "case_insensitive");
-        bool caseInsensitive = ci !is null && isTruthy(*ci);
-        long contextLines = 0;
+        auto caseInsensitive = ci !is null && isTruthy(*ci);
+        auto contextLines = 0L;
         auto cl = argOf(args, "context_lines");
         if (cl !is null && cl.type != JSONType.null_)
             if (auto err = coerceInt(*cl, "context_lines", contextLines))
@@ -3003,7 +3027,7 @@ version (unittest)
         auto ctx = ToolContext(dir);
         write(buildPath(dir, "f.txt"), "x\n");
 
-        auto noPath = dispatch("read_file", jobj(), ctx);
+        const noPath = dispatch("read_file", jobj(), ctx);
         assert(noPath == "error: tool 'read_file' raised KeyError: 'file_path'");
 
         JSONValue a;
@@ -3086,9 +3110,8 @@ version (unittest)
         mkdirRecurse(buildPath(dir, "sub"));
         write(buildPath(dir, "f.txt"), "x\n");
 
-        JSONValue[] none;
         JSONValue empty;
-        empty.array = none;
+        empty.array = [];
         JSONValue a;
         a["files"] = empty;
         assert(dispatch("read_multiple_files", a, ctx)
@@ -3460,7 +3483,7 @@ version (unittest)
         auto shape = dispatch("grep", JSONValue("not an object"), ctx);
         assert(shape.canFind("arguments must be a JSON object"));
 
-        auto missing = dispatch("list_files", jobj(), ctx);
+        const missing = dispatch("list_files", jobj(), ctx);
         assert(missing == "error: tool 'list_files' raised KeyError: 'pattern'");
     }
 

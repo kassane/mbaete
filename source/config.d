@@ -17,12 +17,19 @@ import mbaete.secrets : SecretPattern, encryptKeyEnv;
 import mbaete.mcp : McpServerConfig, McpTransport, parseMcpServers,
     parseMcpServersJson;
 
+/// Env var holding the XDG config directory.
 enum xdgConfigEnv = "XDG_CONFIG_HOME";
+/// Env var holding the home directory.
 enum homeEnv = "HOME";
+/// Directory name under the config dir.
 enum globalDirName = "mbaete";
+/// Project-local runtime directory name.
 enum runtimeDirName = ".mbaete";
+/// Global config file name.
 enum configFileName = "config.toml";
+/// Project config file name.
 enum projectConfigFileName = "mbaete.toml";
+/// MCP servers file name under the runtime dir.
 enum mcpJsonFileName = "mcp.json";
 
 /// The global config directory, honoring XDG_CONFIG_HOME and falling back to ~/.config.
@@ -45,7 +52,7 @@ string findProjectRoot(scope const(string) start)
     {
         if (exists(buildPath(current, ".git")) || exists(buildPath(current, projectConfigFileName)))
             return current;
-        auto parent = buildNormalizedPath(buildPath(current, ".."));
+        const parent = buildNormalizedPath(buildPath(current, ".."));
         if (parent == current)
             return root;
         current = parent;
@@ -94,8 +101,11 @@ parses, validates and overlays onto the LLM keys below.
 +/
 struct Config
 {
+    /// Model id the session starts with.
     string model;
+    /// Endpoint the provider requests go to.
     string baseUrl;
+    /// API key sent to the endpoint.
     string apiKey;
     /// The profile config selects when no flag does; "" means none.
     string activeProfile;
@@ -105,7 +115,9 @@ struct Config
     Profile[string] profiles;
     /// Response cache on unless config turns it off.
     bool cache = true;
+    /// Where the response cache lives.
     string cacheDir;
+    /// Where the global config lives.
     string configDir;
     /// Model window in tokens; the request budget derives from it.
     uint contextWindow = defaultContextWindow;
@@ -882,7 +894,7 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName), `model = "proj-model"` ~ "\n");
 
-        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        const cfg = loadConfig(buildPath(tmp, "proj"));
         assert(cfg.model == "proj-model");
         assert(cfg.baseUrl == "http://global/v1");
         assert(cfg.cache);
@@ -904,7 +916,7 @@ version (unittest)
         write(buildPath(tmp, "proj", projectConfigFileName),
             "sanitize_thinking = true\n" ~ "temperature = 0.2\n"
             ~ "proactive_summaries = true\n");
-        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        const cfg = loadConfig(buildPath(tmp, "proj"));
         assert(cfg.sanitizeThinking);
         assert(cfg.temperature == 0.2);
         assert(cfg.proactiveSummaries);
@@ -1131,7 +1143,7 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName),
             "no_skills = true\nno_read_guard = true\n");
-        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        const cfg = loadConfig(buildPath(tmp, "proj"));
         assert(cfg.noSkills && cfg.noReadGuard);
         assert(cfg.skillsDir == ["/a/skills", "/b/skills"]);
 

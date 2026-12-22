@@ -30,6 +30,7 @@ private bool requestAbandoned = false;
 /// Shut down the receive side only.
 enum shutRead = 0;
 
+/// POSIX shutdown(2): close one or both directions of a socket.
 extern (C) int shutdown(int fd, int how);
 
 /++
@@ -43,25 +44,37 @@ void abortInFlightRequest()
 {
     requestAbandoned = true;
     if (requestSocket >= 0)
-        shutdown(requestSocket, shutRead);
+        cast(void) shutdown(requestSocket, shutRead);
 }
 
+/// Env var that names the API key.
 enum apiKeyEnv = "OPENAI_API_KEY";
+/// Env var that names the provider base URL.
 enum apiBaseEnv = "OPENAI_API_BASE";
+/// Env var that names the model.
 enum modelEnv = "MBAETE_MODEL";
+/// Base URL used when nothing else sets one.
 enum defaultApiBase = "http://127.0.0.1:8080/v1";
+/// Key sent when no real one is configured.
 enum localApiKey = "local";
+/// Model used when nothing else sets one.
 enum defaultModel = "qwen3.6-35b-a3b";
+/// Completion cap used when nothing else sets one.
 enum defaultMaxTokens = 4096;
+/// Sampling temperature used when nothing else sets one.
 enum defaultTemperature = 0.7;
+/// Path appended to the base URL for chat completions.
 enum completionPath = "/chat/completions";
 /// Phobos defaults to 2 minutes of connection silence, which a cold model
 /// load (2+ quiet minutes) trips. Keep both clocks generous instead.
 enum idleTimeout = minutes(10);
+/// Whole-request deadline; a stream slower than this is abandoned.
 enum requestTimeout = minutes(30);
 /// Transient-status retries: attempts after the first, so 3 sends worst case.
 enum maxTransientRetries = 2;
+/// First wait between transient retries; each retry doubles it up to the cap.
 enum initialRetryDelay = dur!"msecs"(500);
+/// Cap on the wait between transient retries.
 enum maxRetryDelay = dur!"msecs"(8000);
 
 /// What a reasoning effort may be, in the order /reasoning lists them.
@@ -85,15 +98,20 @@ enum modelFetchTimeout = dur!"seconds"(6);
 /// One tool call the model asked for; arguments is the raw JSON text.
 struct ToolCall
 {
+    /// Call id the provider assigned.
     string id;
+    /// Name of the tool to run.
     string name;
+    /// Raw JSON text of the call's arguments.
     string arguments;
 }
 
 /// One assistant turn: its text plus any tool calls it requested.
 struct ChatReply
 {
+    /// Answer text of the turn.
     string content;
+    /// Tool calls requested alongside the text.
     ToolCall[] toolCalls;
 }
 
@@ -106,10 +124,15 @@ response deserialization hard-requires fields local servers omit
 +/
 struct Provider
 {
+    /// Base URL of the provider, trailing path included.
     string apiBase;
+    /// Key sent in the Authorization header.
     string apiKey;
+    /// Model identifier requested per turn.
     string model;
+    /// Completion cap per request.
     uint maxTokens = defaultMaxTokens;
+    /// Sampling temperature per request.
     double temperature = defaultTemperature;
     /// Reasoning effort for the session; empty sends none and the
     /// provider's own default applies.
@@ -681,10 +704,10 @@ private ChatReply parseReply(const(JSONValue) value)
             auto fn = optField(call, "function");
             if (fn !is null && fn.type == JSONType.object)
             {
-                auto fnName = optField(*fn, "name");
+                const fnName = optField(*fn, "name");
                 if (fnName !is null && fnName.type == JSONType.string)
                     toolCall.name = fnName.str;
-                auto args = optField(*fn, "arguments");
+                const args = optField(*fn, "arguments");
                 if (args !is null && args.type == JSONType.string)
                     toolCall.arguments = args.str;
             }
@@ -754,7 +777,7 @@ version (unittest)
     {
         auto textOnly = parseJSON(
             `{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`);
-        auto r1 = parseReply(textOnly);
+        const r1 = parseReply(textOnly);
         assert(r1.content == "hi");
         assert(r1.toolCalls.length == 0);
 
@@ -821,7 +844,7 @@ version (unittest)
     @("parseReply tolerates a null content with no tool calls")
     unittest
     {
-        auto r = parseReply(parseJSON(`{"choices":[{"message":{}}]}`));
+        const r = parseReply(parseJSON(`{"choices":[{"message":{}}]}`));
         assert(r.content == "");
         assert(r.toolCalls.length == 0);
     }
@@ -882,7 +905,7 @@ version (unittest)
                 ++calls;
                 throw new HTTPStatusException(503, "unavailable");
                 return cast(char[]) null;
-            }, (Duration d) { requestAbandoned = true; }));
+            }, (Duration) { requestAbandoned = true; }));
         assert(e !is null && e.status == 503);
         assert(calls == 1, "the wait saw Ctrl-C, so no second send");
         requestAbandoned = false;
@@ -951,7 +974,7 @@ version (unittest)
 
         auto http = HTTP();
         http.method = HTTP.Method.post;
-        auto reply = rawPost("http://127.0.0.1:" ~ port.to!string ~ "/v1/chat/completions",
+        const reply = rawPost("http://127.0.0.1:" ~ port.to!string ~ "/v1/chat/completions",
             "{}", http);
         assert(reply.length == body.length, "the reply was transcoded or truncated");
         assert(reply == body, "expected raw UTF-8, got mojibake");

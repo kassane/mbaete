@@ -28,7 +28,9 @@ static immutable validActions = ["add", "clear", "done", "list", "remove"];
 /// One checklist item.
 struct TodoItem
 {
+    /// Task text.
     string text;
+    /// Whether the item is checked off.
     bool done;
 }
 
@@ -49,6 +51,7 @@ private struct Match
 /// Session state behind the todo tool.
 class TodoState
 {
+    /// Checklist items, in order.
     TodoItem[] items;
 
     /// Handle one action: JSON with the current list, or `error: ...`.
@@ -413,7 +416,7 @@ version (unittest)
     {
         auto todo = new TodoState;
         todo.process(parseJSON(`{"action":"add","tasks":["alpha","alpine"]}`));
-        auto miss = todo.process(parseJSON(`{"action":"done","tasks":"gamma"}`));
+        const miss = todo.process(parseJSON(`{"action":"done","tasks":"gamma"}`));
         assert(miss == "error: no task matching 'gamma'");
         auto clash = todo.process(parseJSON(`{"action":"done","tasks":"al"}`));
         assert(clash.canFind("matches multiple items"));
@@ -442,7 +445,7 @@ version (unittest)
         assert(todo.process(parseJSON(`{"action":"add","tasks":[""]}`))
                 == "error: 'add' requires a non-empty 'tasks' parameter");
 
-        auto over = todo.process(parseJSON(`{"action":"add","tasks":["`
+        const over = todo.process(parseJSON(`{"action":"add","tasks":["`
                 ~ "x".replicate(maxItemText + 1) ~ `"]}`));
         assert(over == "error: task text exceeds 500 character limit, please shorten it");
 
@@ -464,7 +467,7 @@ version (unittest)
                 parseJSON(`{"action":"add","tasks":` ~ raw ~ `}`)));
         assert(fill["total"].integer == maxItems);
 
-        auto full = todo.process(parseJSON(`{"action":"add","tasks":["one more"]}`));
+        const full = todo.process(parseJSON(`{"action":"add","tasks":["one more"]}`));
         assert(full == "error: todo list full (50 items max per session)");
 
         // LLMs sometimes JSON-encode the array as a string

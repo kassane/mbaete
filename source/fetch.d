@@ -30,12 +30,15 @@ enum fetchToolName = "fetch_url";
 /// Raw download ceiling; the error line quotes one byte past it, the
 /// amount the reference reads before giving up.
 enum maxResponseBytes = 5 * 1024 * 1024;
+/// maxResponseBytes expressed in megabytes.
 enum maxResponseMegabytes = maxResponseBytes / (1024 * 1024);
 /// Redirect hops allowed before the request is refused.
 enum maxRedirectHops = 10;
 /// Default, floor and ceiling of the timeout argument.
 enum defaultTimeoutSeconds = 30;
+/// Floor of the timeout argument, in seconds.
 enum minTimeoutSeconds = 1;
+/// Ceiling of the timeout argument, in seconds.
 enum maxTimeoutSeconds = 120;
 /// Connect budget: the reference leaves connect untimed, but a connect
 /// that never answers would stall the whole session.
@@ -47,14 +50,20 @@ enum maxEntityName = 16;
 
 /// Headers every request carries.
 enum requestHeaderUserAgent = "User-Agent";
+/// User-Agent value sent on every request.
 enum requestUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     ~ "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// Header name carrying the Accept value.
 enum requestHeaderAccept = "Accept";
+/// Accept value sent on every request.
 enum requestAccept = "text/markdown,text/html,text/plain,application/json,*/*;q=0.8";
+/// Header name carrying the Accept-Language value.
 enum requestHeaderAcceptLanguage = "Accept-Language";
+/// Accept-Language value sent on every request.
 enum requestAcceptLanguage = "en-US,en;q=0.9";
 /// Response headers read back.
 enum responseHeaderContentType = "content-type";
+/// Redirect target header, followed hop by hop.
 enum responseHeaderLocation = "location";
 
 /// Hostnames whose own loopback answers are wanted; every other name
@@ -108,7 +117,7 @@ string fetchTool(const(JSONValue) args, const(ToolContext) ctx)
         fmt = parseFormat(p.str);
     }
 
-    auto u = argOf(args, "url");
+    const u = argOf(args, "url");
     if (u is null || u.type != JSONType.string || u.str.length == 0)
         return "error: url must be a non-empty string";
     const url = u.str;
@@ -324,7 +333,7 @@ string checkUrlSafety(const string url)
         AddrVerdict verdict;
         if (addr.addressFamily == AddressFamily.INET)
         {
-            uint octets;
+            auto octets = 0u;
             if (!parseV4(addr.toAddrString, octets))
                 continue;
             verdict = classifyV4(octets);
@@ -447,7 +456,7 @@ private AddrVerdict classifyV6(const ubyte[16] bytes)
             return verdict;
         }
     }
-    uint embedded;
+    auto embedded = 0u;
     if (parseEmbeddedV4(bytes, embedded))
         return classifyV4(embedded);
     verdict.blocked = (bytes[0] & 0xFE) == 0xFC // fc00::/7 unique local

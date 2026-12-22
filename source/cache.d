@@ -15,6 +15,7 @@ import std.typecons : Nullable;
 import c.sqlite3;
 import mbaete.config : runtimeDirName;
 
+/// File name of the response cache database.
 enum cacheDbFileName = "cache.db";
 
 /++
@@ -42,8 +43,10 @@ private enum schemaSql = `
     );
 `;
 
+/// Raised on a cache open, read, write or sqlite failure.
 class CacheException : Exception
 {
+    /// Carries the sqlite message through to the caller.
     this(string msg)
     {
         super(msg);
@@ -53,14 +56,18 @@ class CacheException : Exception
 /// One cached turn: the assistant message (as JSON) and finish_reason.
 struct CacheHit
 {
+    /// Stored assistant message, as JSON.
     JSONValue message;
+    /// Stored finish_reason.
     string finishReason;
 }
 
 /// Cache statistics .
 struct CacheStats
 {
+    /// Cached entries in the table.
     long entries;
+    /// Database file size, in bytes.
     long sizeBytes;
 }
 
@@ -71,21 +78,25 @@ identity-based and idempotent. WAL journaling survives concurrent readers.
 +/
 final class LLMCache
 {
-@trusted: // sqlite3 C calls: explicit-length binds, out-params, error strings
+    // Every method is @trusted: sqlite3 C calls with explicit-length binds,
+    // out-params and error strings, all fenced by the API contracts.
     private sqlite3* conn;
     private string dbPath;
 
-    this(string dbPath)
+    /// Holds the database path; open() connects.
+    @trusted this(string dbPath)
     {
         this.dbPath = dbPath;
     }
 
-    bool isOpen() const
+    /// Whether the connection is open.
+    @trusted bool isOpen() const
     {
         return conn !is null;
     }
 
-    void open()
+    /// Open the database, creating the schema if absent.
+    @trusted void open()
     {
         if (conn !is null)
             return;
@@ -102,7 +113,7 @@ final class LLMCache
     }
 
     /// Close the connection; idempotent .
-    void close()
+    @trusted void close()
     {
         if (conn !is null)
         {
@@ -112,13 +123,13 @@ final class LLMCache
     }
 
     /// Hit returns the stored assistant message; miss returns an empty Nullable.
-    Nullable!CacheHit get(const JSONValue request)
+    @trusted Nullable!CacheHit get(const JSONValue request)
     {
         auto st = prepare("SELECT response FROM cache WHERE key = ?");
         scope (exit)
             sqlite3_finalize(st);
         bindText(st, 1, cacheKey(request));
-        auto rc = sqlite3_step(st);
+        const rc = sqlite3_step(st);
         if (rc == SQLITE_DONE)
             return Nullable!CacheHit.init;
         if (rc != SQLITE_ROW)
@@ -130,7 +141,8 @@ final class LLMCache
         return Nullable!CacheHit(hit);
     }
 
-    void put(const JSONValue request, JSONValue message, string finishReason)
+    /// Store a turn under the request's cache key.
+    @trusted void put(const JSONValue request, JSONValue message, string finishReason)
     {
         auto st = prepare(
             "INSERT OR REPLACE INTO cache "
@@ -150,13 +162,14 @@ final class LLMCache
         stepDone(st, "insert");
     }
 
-    Nullable!string getMeta(string key)
+    /// Read a meta-table value, or empty when unset.
+    @trusted Nullable!string getMeta(string key)
     {
         auto st = prepare("SELECT value FROM meta WHERE key = ?");
         scope (exit)
             sqlite3_finalize(st);
         bindText(st, 1, key);
-        auto rc = sqlite3_step(st);
+        const rc = sqlite3_step(st);
         if (rc == SQLITE_DONE)
             return Nullable!string.init;
         if (rc != SQLITE_ROW)
@@ -164,7 +177,8 @@ final class LLMCache
         return Nullable!string(columnText(st, 0));
     }
 
-    void setMeta(string key, string value)
+    /// Write a meta-table value.
+    @trusted void setMeta(string key, string value)
     {
         auto st = prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
         scope (exit)
@@ -174,7 +188,8 @@ final class LLMCache
         stepDone(st, "insert meta");
     }
 
-    CacheStats stats()
+    /// Entry count and database file size.
+    @trusted CacheStats stats()
     {
         CacheStats s;
         auto st = prepare("SELECT COUNT(*) FROM cache");
@@ -188,7 +203,7 @@ final class LLMCache
     }
 
     /// Drop cached entries, keep meta .
-    void clear()
+    @trusted void clear()
     {
         auto st = prepare("DELETE FROM cache");
         scope (exit)
@@ -197,7 +212,7 @@ final class LLMCache
     }
 
     /// Deterministic SHA-256 over the identity fields .
-    static string cacheKey(const JSONValue request)
+    @trusted static string cacheKey(const JSONValue request)
     {
         auto digest = sha256Of(canonicalKey(request));
         return digest.toHexString!(LetterCase.lower).idup;
@@ -205,10 +220,10 @@ final class LLMCache
 
     // -- sqlite helpers --
 
-    private void exec(string sql)
+    private @trusted void exec(string sql)
     {
         char* err = null;
-        auto rc = sqlite3_exec(conn, sql.toStringz, null, null, &err);
+        const rc = sqlite3_exec(conn, sql.toStringz, null, null, &err);
         if (rc != SQLITE_OK)
         {
             auto msg = err is null ? "unknown" : fromStringz(err).idup;
@@ -217,7 +232,7 @@ final class LLMCache
         }
     }
 
-    private sqlite3_stmt* prepare(string sql)
+    private @trusted sqlite3_stmt* prepare(string sql)
     {
         if (conn is null)
             throw new CacheException("cache not open");
@@ -227,7 +242,7 @@ final class LLMCache
         return st;
     }
 
-    private void bindText(sqlite3_stmt* st, int idx, string value)
+    private @trusted void bindText(sqlite3_stmt* st, int idx, string value)
     {
         // Explicit length: no NUL-termination dependency in bindings.
         auto rc = sqlite3_bind_text(st, idx, value.ptr, cast(int) value.length, null);
@@ -235,20 +250,20 @@ final class LLMCache
             throw dbError("bind");
     }
 
-    private void stepDone(sqlite3_stmt* st, string what)
+    private @trusted void stepDone(sqlite3_stmt* st, string what)
     {
-        auto rc = sqlite3_step(st);
+        const rc = sqlite3_step(st);
         if (rc != SQLITE_DONE)
             throw dbError(what);
     }
 
-    private string columnText(sqlite3_stmt* st, int col)
+    private @trusted string columnText(sqlite3_stmt* st, int col)
     {
         auto p = sqlite3_column_text(st, col);
         return p is null ? null : fromStringz(cast(const(char)*) p).idup;
     }
 
-    private CacheException dbError(string what)
+    private @trusted CacheException dbError(string what)
     {
         auto msg = conn is null ? "unknown" : fromStringz(sqlite3_errmsg(conn)).idup;
         return new CacheException(what ~ ": " ~ msg);
@@ -280,7 +295,7 @@ private string canonicalKey(const JSONValue request) @trusted
     bool first = true;
     if (request.type == JSONType.object)
     {
-        auto obj = request.object();
+        const obj = request.object();
         foreach (name; keyFieldNames)
         {
             auto p = name in obj;
@@ -310,7 +325,7 @@ private void putMessages(Sc)(ref Sc app, const JSONValue v) @trusted
     {
         if (m.type != JSONType.object)
             continue;
-        auto role = "role" in m.object();
+        const role = "role" in m.object();
         if (role !is null && role.type == JSONType.string && role.str == "system")
             continue;
         if (!first)

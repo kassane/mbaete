@@ -28,8 +28,11 @@ private enum urandomPath = "/dev/urandom";
 match. `name` only exists so a bad entry can be named back. +/
 struct SecretPattern
 {
+    /// Shape name reported for a bad entry.
     string name;
+    /// Literal prefix the token starts with.
     string prefix;
+    /// Regex the token body must match.
     string bodyRegex;
 }
 
@@ -186,6 +189,7 @@ final class SecretShield
         dead = true;
     }
 
+    /// Whether `destroy` has already run.
     @property bool destroyed() const
     {
         return dead;
@@ -200,7 +204,7 @@ private:
     algebraic visitor fuses the types a branch returns and the fused order
     is not the one the content field is declared with.
     +/
-    private ChatMessageContent maskContent(ChatMessageContent content)
+    ChatMessageContent maskContent(ChatMessageContent content)
     {
         ChatMessageContent masked = content;
         content.match!(
@@ -217,7 +221,7 @@ private:
     }
 
     /// Only text carries credentials: images and files pass through whole.
-    private ChatUserMessageContentItem maskPart(ChatUserMessageContentItem part)
+    ChatUserMessageContentItem maskPart(ChatUserMessageContentItem part)
     {
         ChatUserMessageContentItem masked = part;
         part.match!(
@@ -225,14 +229,14 @@ private:
             masked = ChatUserMessageContentItem(
                 ChatUserMessageTextContent(encryptText(text.text)));
         },
-            (ChatUserMessageImageContent image) {},
-            (ChatUserMessageFileContent file) {},
+            (ChatUserMessageImageContent _) {},
+            (ChatUserMessageFileContent _) {},
         );
         return masked;
     }
 
     /// One token: the prefix stays, the body is masked to the same length.
-    private string fake(const(string) token)
+    string fake(const(string) token)
     {
         foreach (p; patterns)
             if (token.startsWith(p.prefix))
@@ -253,7 +257,7 @@ private:
     alphabet: same length, same character set, and the same token masks to
     the same fake for as long as the key lives.
     +/
-    private string fakeBody(const(string) 
+    string fakeBody(const(string) 
         body)
     {
         auto out_ = appender!string();
@@ -280,10 +284,10 @@ private:
     `-` or `_` in their bodies. The alphabet stays a subset of every
     shape's body for that reason, so its size is fixed at 62.
     +/
-    private enum fakeAlphabet =
+    enum fakeAlphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-    private ubyte[] stream(const(ubyte)[] data)
+    ubyte[] stream(const(ubyte)[] data)
     {
         auto mac = HMAC!SHA256(key);
         mac.put(cast(const(ubyte)[]) tweak);
