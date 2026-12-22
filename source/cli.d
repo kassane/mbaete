@@ -15,7 +15,7 @@ enum defaultMaxTurns = 200;
 /// at every release.
 enum productName = "mbaete";
 /// Version printed by -v/--version.
-enum versionString = "0.4.1";
+enum versionString = "0.4.2";
 
 /// The --commands vocabulary: unrestricted, disabled, approval (not in
 /// this build), or a comma-separated whitelist.
