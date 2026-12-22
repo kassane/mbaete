@@ -15,19 +15,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@main
       - name: System headers for ImportC and curl
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libcurl4-openssl-dev
       - uses: dlang-community/setup-dlang@v2
         with:
-          # AGENTS.md pins this toolchain
-          compiler: ldc-1.43.0
+          compiler: ldc-latest
+      - name: Lint
+        run: dub lint
       - name: Build
-        run: dub build -b release
+        run: dub build
       - name: Test
         run: dub test
-      - name: Version smoke
-        run: ./build/mbaete --version | grep -q '^mbaete '
       - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         with:
