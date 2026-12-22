@@ -22,7 +22,7 @@ jobs:
         with:
           compiler: ldc-latest
       - name: Lint
-        run: dub lint
+        run: dub lint -q
       - name: Build
         run: dub build
       - name: Test
