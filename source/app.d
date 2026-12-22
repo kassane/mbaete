@@ -31,7 +31,10 @@ import mbaete.context : FittedRequest, budgetFor, bytesPerToken, compactHistory,
 import mbaete.customcmd : runCustomCommand;
 import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
     parseCli, productName, taskFromInput, versionString;
-import mbaete.config : Config, findProjectRoot, loadConfig, runtimeDirName;
+import mbaete.config : Config, LlmSnapshot, Profile, effectiveLlm,
+    findProjectRoot, llmSnapshot, loadConfig, profileCliSource,
+    profileListText, profileSwitchText, profileUnknownText, resolveProfile,
+    runtimeDirName;
 import mbaete.secrets : SecretShield;
 import mbaete.input : CommandOutcome, ParsedInput, btwAbortText, btwCommand,
     btwNeedsTty, btwUsage, commandHelp, compactDropFlag, continueCommand,
@@ -145,16 +148,32 @@ struct RevertState
 }
 
 /++
+What /profile switches between: the tables as loaded, the profile in
+force, and the two snapshots a switch starts from -- the config's own
+keys for a set, whatever startup resolved to for a revert.
++/
+struct ProfileState
+{
+    Profile[string] profiles; /// the tables as loaded, by name
+    string startupName; /// the profile the session started under ("" = none)
+    string currentName; /// the profile in force right now
+    LlmSnapshot pre; /// the config's LLM keys before any overlay
+    LlmSnapshot startup; /// what the startup overlay resolved to
+}
+
+/++
 Run one parsed command against the session. Every handler answers in
 text; only a stop answer ends the session, and a name the registry does
 not have is refused here rather than handed to the model. `provider`
 takes the session's model and effort, `revert` remembers what the last
-change replaced, and `ctx`/`opts` are mutated in place by the grants and
-the turn cap.
+change replaced, `ctx`/`opts` are mutated in place by the grants and
+the turn cap, and `/profile` rewrites `view`, the budget and `profiles`
+under the turns that follow it.
 +/
 private CommandOutcome runCommand(const ParsedInput parsed,
     ref Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
-    ref ToolContext ctx, ref CliOptions opts, const size_t contextBudget,
+    ref ToolContext ctx, ref CliOptions opts, ref TurnView view,
+    ref size_t contextBudget, ref ProfileState profiles,
     ref RevertState revert)
 {
     if (parsed.cmd == "!!")
@@ -181,6 +200,10 @@ private CommandOutcome runCommand(const ParsedInput parsed,
 
     case "/reasoning":
         return reasoningCommand(parsed.cmdArg, provider, revert);
+
+    case "/profile":
+        return profileCommand(parsed.cmdArg, provider, profiles, view,
+            contextBudget, opts);
 
     case "/add-dir":
     case "/add-dir-ro":
@@ -555,6 +578,64 @@ private CommandOutcome switchModel(const string newModel, ref Provider provider,
 }
 
 /++
+Put a snapshot on the session the way startup put the config's values
+on it: the flags keep the say they had, the snapshot fills the rest,
+and the budget and the sanitizer follow the profile into the turns
+after this one.
++/
+private void applyLlm(const LlmSnapshot s, ref Provider provider,
+    const CliOptions opts, ref size_t contextBudget, ref TurnView view)
+{
+    const model = opts.model.length ? opts.model
+        : environment.get(modelEnv, s.model);
+    provider.model = model.length ? model : defaultModel;
+    provider.apiBase = opts.baseUrl.length ? opts.baseUrl
+        : s.baseUrl.length ? s.baseUrl
+            : environment.get(apiBaseEnv, defaultApiBase);
+    provider.apiKey = opts.apiKey.length ? opts.apiKey
+        : s.apiKey.length ? s.apiKey
+            : environment.get(apiKeyEnv, localApiKey);
+    provider.temperature = pickTemperature(opts.temperature, s.temperature);
+    provider.reasoningEffort = s.reasoningEffort;
+    contextBudget = budgetFor(s.contextWindow);
+    view.cleanThinking = pickSanitize(opts.sanitizeThinking, s.sanitizeThinking);
+}
+
+/++
+/profile: list the tables, switch to one, or put back what startup
+resolved. A switch re-derives the session's model stack from the
+config's own snapshot under the chosen table, so a profile that names
+only a model still runs on the config's endpoint and key.
++/
+private CommandOutcome profileCommand(const string arg, ref Provider provider,
+    ref ProfileState state, ref TurnView view, ref size_t contextBudget,
+    const CliOptions opts)
+{
+    const said = arg.strip;
+    if (!said.length)
+        return CommandOutcome(profileListText(state.profiles, state.currentName));
+
+    const(Profile)* chosen;
+    LlmSnapshot target;
+    if (said == "-")
+        target = state.startup;
+    else
+    {
+        chosen = said in state.profiles;
+        if (chosen is null)
+            return CommandOutcome(profileUnknownText(said, state.profiles), true);
+        target = effectiveLlm(state.pre, *chosen);
+    }
+    applyLlm(target, provider, opts, contextBudget, view);
+    state.currentName = said == "-" ? state.startupName : said;
+    // The name reported is the one whose provider belongs on the line:
+    // the table just picked, or the one startup resolved to.
+    const(Profile)* shown = state.currentName in state.profiles;
+    return CommandOutcome(profileSwitchText(state.currentName,
+        shown !is null ? shown.provider : "", provider.model, provider.apiBase));
+}
+
+/++
 The answer to an id the server does not have: what was asked for, then
 what it does report, capped the way the reference caps that list. The
 reference's "did you mean" suggestions are left out -- they come from a
@@ -747,6 +828,29 @@ int main(string[] args)
         return 0;
     }
 
+    // --list-profiles answers from the raw config before any overlay or
+    // input handling, so the marker shows what startup would pick. The
+    // lines go to stdout; an empty catalog is a note on stderr.
+    if (opts.listProfiles)
+    {
+        Config listed;
+        try
+            listed = loadConfig(getcwd(), opts.mcpProject, opts.mcpConfig);
+        catch (Exception e)
+        {
+            stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+            return 1;
+        }
+        const activeName = opts.profile.length ? opts.profile
+            : listed.activeProfile;
+        const source = opts.profile.length ? profileCliSource
+            : listed.activeProfileSource;
+        auto sink = listed.profiles.length ? stdout : stderr;
+        sink.writeln(stripControls(
+                profileListText(listed.profiles, activeName, source)));
+        return 0;
+    }
+
     // Input surface first: piped stdin is the task unless --repl asks
     // for the interactive session. An empty stream exits before any
     // state (config, continue file) is touched.
@@ -764,6 +868,19 @@ int main(string[] args)
         stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
         return 1;
     }
+    ProfileState profiles;
+    profiles.pre = llmSnapshot(cfg);
+    try
+        resolveProfile(cfg, opts.profile);
+    catch (Exception e)
+    {
+        stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+        return 1;
+    }
+    profiles.profiles = cfg.profiles;
+    profiles.startupName = cfg.activeProfile;
+    profiles.currentName = cfg.activeProfile;
+    profiles.startup = llmSnapshot(cfg);
     auto modelArg = opts.model.length ? opts.model : environment.get(modelEnv, cfg.model);
     auto provider = Provider(modelArg, opts.baseUrl.length ? opts.baseUrl
             : cfg.baseUrl,
@@ -796,7 +913,7 @@ int main(string[] args)
     // Either source turns the aggressive sanitizer on; the light head pass
     // always runs inside runTurns.
     const cleanThinking = pickSanitize(opts.sanitizeThinking, cfg.sanitizeThinking);
-    const contextBudget = budgetFor(cfg.contextWindow);
+    size_t contextBudget = budgetFor(cfg.contextWindow);
     auto ctx = ToolContext(findProjectRoot(getcwd()), opts.filesMode);
     ctx.maxOutputBytes = cast(size_t) opts.maxOutputKb * 1024;
     ctx.maxReadLines = opts.maxOutputLines;
@@ -954,7 +1071,7 @@ int main(string[] args)
         const script = isCommandScript(task);
         if (script && (opts.oneshotCommands || cfg.oneshotCommands))
             return runInputScript(task, provider, messages, schemas, ctx, opts,
-                contextBudget, view);
+                contextBudget, view, profiles);
         // Piped input comes from somewhere else, so a script stays a
         // prompt unless the flag says otherwise.
         if (script)
@@ -982,6 +1099,9 @@ int main(string[] args)
     // What /model - and /reasoning - can put back: this session's own
     // changes, and nothing an earlier run left behind.
     RevertState revert;
+    // The session's view: /profile flips its sanitizer flag under the
+    // turns that follow it.
+    auto view = TurnView(stdout, cleanThinking, colorFor(stdout));
     string[] pendingInput; // complete lines typed while the model worked
     bool queuedEof;        // Ctrl-D arrived among them
     bool ctrlCArmed;       // the first Ctrl-C on an empty prompt was spent
@@ -1159,7 +1279,7 @@ int main(string[] args)
             interruptRequested = false; // a line submitted starts clean
             ctrlCArmed = false;
             runSideTurn(provider, messages, parsed.cmdArg, schemas, ctx,
-                opts.maxTurns, contextBudget, cleanThinking);
+                opts.maxTurns, contextBudget, view.cleanThinking);
             continue;
         }
         else if (parsed.isCommand && parsed.cmd == continueCommand)
@@ -1174,7 +1294,7 @@ int main(string[] args)
         else if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
-                ctx, opts, contextBudget, revert);
+                ctx, opts, view, contextBudget, profiles, revert);
             if (outcome.text.length)
             {
                 const failed = outcome.isError;
@@ -1203,8 +1323,7 @@ int main(string[] args)
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
-                opts.maxTurns, contextBudget, TurnView(stdout, cleanThinking,
-                    colorFor(stdout)));
+                opts.maxTurns, contextBudget, view);
             if (answer.length)
             {
                 stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
@@ -1245,7 +1364,8 @@ before an answer, else 0.
 +/
 private int runInputScript(const(string) text, ref Provider provider,
     ref ChatMessage[] messages, JSONValue schemas, ref ToolContext ctx,
-    ref CliOptions opts, const size_t contextBudget, TurnView view)
+    ref CliOptions opts, ref size_t contextBudget, ref TurnView view,
+    ref ProfileState profiles)
 {
     string lastText; /// the last step that produced output
     bool lastError; /// whether that step failed
@@ -1304,7 +1424,7 @@ private int runInputScript(const(string) text, ref Provider provider,
                 continue;
             }
             const outcome = runCommand(parsed, provider, messages, schemas,
-                ctx, opts, contextBudget, revert);
+                ctx, opts, view, contextBudget, profiles, revert);
             // An answer here is the step's visible output: kept, not printed,
             // until the script has run out of lines.
             if (outcome.text.length)

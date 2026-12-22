@@ -4,6 +4,21 @@
 
 Added:
 
+- `/profile` (`source/config.d`, `source/cli.d`, `source/input.d`,
+  `source/app.d`): named LLM profiles from `[profiles.NAME]` config
+  tables, validated against the reference's allowed key set with its
+  error wording (unknown key, wrong type, bad `reasoning_effort`
+  level), `active_profile` in either config file and `--profile` on top
+  of both, project profiles unable to name an endpoint or key the same
+  way top-level project keys cannot, and the chosen table's keys
+  overlaying the config's own so a profile that names only a model
+  still runs on the config's endpoint. `--list-profiles` prints the
+  listing and exits (lines to stdout, the empty-catalog note to
+  stderr), an unknown name at startup fails the run with the known
+  list, and `/profile` lists, switches (`profile: / model: /
+  endpoint:` lines), reverts with `-` to what startup resolved, and
+  refuses an unknown name with the available list.
+
 - `/btw` and `/continue` (`source/input.d`, `source/app.d`,
   `source/tracker.d`): the two commands that reach the model without
   joining the conversation. `/btw <question>` answers off to the side:

@@ -4,6 +4,7 @@ module mbaete.config;
 import std.algorithm : canFind, sort;
 import std.array : join;
 import std.file : exists, readText;
+import std.math : isNaN;
 import std.path : buildNormalizedPath, buildPath;
 import std.process : environment;
 import std.exception : enforce, assertThrown;
@@ -52,15 +53,56 @@ string findProjectRoot(scope const(string) start)
 }
 
 /++
-Keys mbaete consumes today. Nested tables (profiles, audit,
-a2a_servers) and path resolution are deferred to their port phases;
-`mcp_servers` parses here and connects through the client.
+One `[profiles.NAME]` table: the keys this port has a setting for,
+kept only where they can be applied. The remaining allowed keys
+validate and ride along, since the port has no `top_p`, `seed` or
+`show_thinking` to put them in.
++/
+struct Profile
+{
+    string provider; /// shown in the listing; the port dispatches no providers
+    string model; /// the table's model id
+    string baseUrl; /// the table's endpoint; a project file cannot set it
+    string apiKey; /// the table's key; a project file cannot set it either
+    uint contextWindow; /// 0 = the table does not set one
+    double temperature = double.nan; /// NaN = the table does not set one
+    string reasoningEffort; /// empty = the table does not set one
+    bool sanitizeSet; /// whether the table carries sanitize_thinking at all
+    bool sanitizeThinking; /// the value it carries when it does
+}
+
+/++
+The LLM keys a profile overlays, snapshotted so a switch starts from
+the config's own values instead of whatever the last profile set.
++/
+struct LlmSnapshot
+{
+    string model; /// the model id in force
+    string baseUrl; /// the endpoint in force
+    string apiKey; /// the key in force
+    string reasoningEffort; /// the effort in force; empty sends none
+    uint contextWindow = defaultContextWindow; /// the window the budget sizes from
+    double temperature = double.nan; /// NaN leaves the provider default
+    bool sanitizeThinking; /// the full sanitizer's switch
+}
+
+/++
+Keys mbaete consumes today. Nested tables (audit, a2a_servers) and
+path resolution are deferred to their port phases; `mcp_servers`
+parses here and connects through the client, and `[profiles.*]`
+parses, validates and overlays onto the LLM keys below.
 +/
 struct Config
 {
     string model;
     string baseUrl;
     string apiKey;
+    /// The profile config selects when no flag does; "" means none.
+    string activeProfile;
+    /// Which layer set `active_profile`, for the listing's marker.
+    string activeProfileSource;
+    /// `[profiles.NAME]` tables by name, project keys merged over global.
+    Profile[string] profiles;
     /// Response cache on unless config turns it off.
     bool cache = true;
     string cacheDir;
@@ -121,15 +163,17 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
 {
     Config cfg;
     cfg.configDir = globalConfigDir();
-    auto tables = [
-        parseIfExists(buildPath(cfg.configDir, configFileName)),
-        parseIfExists(buildPath(findProjectRoot(baseDir), projectConfigFileName)),
+    const paths = [
+        buildPath(cfg.configDir, configFileName),
+        buildPath(findProjectRoot(baseDir), projectConfigFileName),
     ];
+    auto tables = [parseIfExists(paths[0]), parseIfExists(paths[1])];
     // The config file set `encrypt_secrets` itself, so it had the say.
     bool encryptSecretsSeen;
     foreach (i, table; tables)
     {
         const fromProject = i == 1;
+        const source = paths[i];
         foreach (key, value; table)
         {
             switch (key)
@@ -213,6 +257,17 @@ Config loadConfig(scope const(string) baseDir, bool allowProjectMcp = false,
                 break;
             case "context_window":
                 cfg.contextWindow = uintValue(key, value);
+                break;
+            case "profiles":
+                mergeProfiles(cfg.profiles, value, source, fromProject);
+                break;
+            case "active_profile":
+                enforce(value.type == TOML_TYPE.STRING,
+                    format("%s: 'active_profile' must be a string, got %s",
+                        source, tomlTypeName(value.type)));
+                cfg.activeProfile = value.str.idup;
+                cfg.activeProfileSource = fromProject
+                    ? profileProjectSource : profileGlobalSource;
                 break;
             case "mcp_servers":
                 if (fromProject && !allowProjectMcp)
@@ -413,6 +468,329 @@ private uint uintValue(scope const(string) key, ref const TOMLValue value)
     enforce(value.integer > 0 && value.integer <= uint.max,
         format("%s: out of range", key));
     return cast(uint) value.integer;
+}
+
+/// Every key a profile may carry, in the reference's allowed set.
+private immutable string[] profileKeyList = [
+    "description", "provider", "model", "api_key", "user_agent",
+    "base_url", "aws_profile", "project", "location",
+    "max_output_tokens", "max_context_tokens", "temperature", "top_p",
+    "seed", "extra_body", "reasoning_effort", "sanitize_thinking",
+    "show_thinking",
+];
+
+/// The layer `--profile` picks a profile from, for the listing's marker.
+enum profileCliSource = "via --profile";
+/// The layer the project file's `active_profile` picks.
+enum profileProjectSource = "via project config";
+/// The layer the global file's `active_profile` picks.
+enum profileGlobalSource = "via global config";
+
+/// The allowed set, sorted the way the reference's error lists it.
+private string profileKeysAllowed()
+{
+    auto keys = profileKeyList.dup;
+    sort(keys);
+    return keys.join(", ");
+}
+
+/// What a profile key's type must be, by the name it answers to.
+private string profileExpectedType(scope const(string) key)
+{
+    switch (key)
+    {
+    case "max_output_tokens", "max_context_tokens", "seed":
+        return "int";
+    case "temperature", "top_p":
+        return "int or float";
+    case "sanitize_thinking", "show_thinking":
+        return "bool";
+    case "extra_body":
+        return "dict";
+    default:
+        return "str";
+    }
+}
+
+/// The Python-side type name a TOML value reports as.
+private string tomlTypeName(const TOML_TYPE type)
+{
+    final switch (type)
+    {
+    case TOML_TYPE.STRING:
+        return "str";
+    case TOML_TYPE.INTEGER:
+        return "int";
+    case TOML_TYPE.FLOAT:
+        return "float";
+    case TOML_TYPE.TRUE:
+    case TOML_TYPE.FALSE:
+        return "bool";
+    case TOML_TYPE.ARRAY:
+        return "list";
+    case TOML_TYPE.TABLE:
+        return "dict";
+    case TOML_TYPE.OFFSET_DATETIME:
+    case TOML_TYPE.LOCAL_DATETIME:
+    case TOML_TYPE.LOCAL_DATE:
+    case TOML_TYPE.LOCAL_TIME:
+        return "datetime";
+    }
+}
+
+/// One profile key against its expected type, in the reference's wording.
+private void expectProfileType(scope const(string) source,
+    scope const(string) name, scope const(string) key, ref const TOMLValue value)
+{
+    const expected = profileExpectedType(key);
+    bool ok;
+    switch (expected)
+    {
+    case "str":
+        ok = value.type == TOML_TYPE.STRING;
+        break;
+    case "int":
+        ok = value.type == TOML_TYPE.INTEGER;
+        break;
+    case "int or float":
+        ok = value.type == TOML_TYPE.INTEGER || value.type == TOML_TYPE.FLOAT;
+        break;
+    case "bool":
+        ok = value.type == TOML_TYPE.TRUE || value.type == TOML_TYPE.FALSE;
+        break;
+    case "dict":
+        ok = value.type == TOML_TYPE.TABLE;
+        break;
+    default:
+        ok = false;
+        break;
+    }
+    enforce(ok, format("%s: profiles.%s.%s expected %s, got %s",
+            source, name, key, expected, tomlTypeName(value.type)));
+}
+
+/++
+The `[profiles.*]` tables from one config file. Every key is checked
+against the allowed set and its type first, the effort against the
+levels /reasoning accepts, and only then do the keys this port has a
+setting for merge over what an earlier file laid down: project keys win
+per key, and a project file names no endpoint or key, the same wall the
+top-level `base_url` and `api_key` hit.
++/
+private void mergeProfiles(ref Profile[string] dst, ref const TOMLValue value,
+    scope const(string) source, const bool fromProject)
+{
+    enforce(value.type == TOML_TYPE.TABLE,
+        format("%s: 'profiles' must be a table of tables", source));
+    foreach (name, body; value.table)
+    {
+        enforce(body.type == TOML_TYPE.TABLE,
+            format("%s: profiles.%s must be a table, got %s",
+                source, name, tomlTypeName(body.type)));
+        foreach (key, v; body.table)
+        {
+            enforce(profileKeyList.canFind(key),
+                format("%s: profiles.%s: '%s' is not allowed in a profile. "
+                    ~ "Profiles only support LLM-related keys: %s",
+                    source, name, key, profileKeysAllowed()));
+            expectProfileType(source, name, key, v);
+        }
+        if ("reasoning_effort" in body.table)
+        {
+            const effort = body.table["reasoning_effort"].str;
+            enforce(reasoningLevels.canFind(effort),
+                format("%s: profiles.%s.reasoning_effort must be one of %s, "
+                    ~ "got '%s'", source, name, reasoningLevels.join(", "), effort));
+        }
+        Profile updated = name in dst ? dst[name] : Profile.init;
+        foreach (key, v; body.table)
+        {
+            switch (key)
+            {
+            case "provider":
+                updated.provider = v.str.idup;
+                break;
+            case "model":
+                updated.model = v.str.idup;
+                break;
+            case "base_url":
+                if (!fromProject)
+                    updated.baseUrl = v.str.idup;
+                break;
+            case "api_key":
+                if (!fromProject)
+                    updated.apiKey = v.str.idup;
+                break;
+            case "max_context_tokens":
+                enforce(v.integer > 0 && v.integer <= uint.max,
+                    format("%s: profiles.%s.%s: out of range",
+                        source, name, key));
+                updated.contextWindow = cast(uint) v.integer;
+                break;
+            case "temperature":
+                updated.temperature = v.type == TOML_TYPE.FLOAT
+                    ? v.floating : cast(double) v.integer;
+                break;
+            case "reasoning_effort":
+                updated.reasoningEffort = v.str.idup;
+                break;
+            case "sanitize_thinking":
+                updated.sanitizeSet = true;
+                updated.sanitizeThinking = v.boolean;
+                break;
+            default:
+                break; // validated above; this port has no setting for it
+            }
+        }
+        dst[name] = updated;
+    }
+}
+
+/++
+Put the profile startup runs under onto the config: `--profile` beats
+`active_profile`, whichever file set it, and the chosen table's keys
+overlay the config's own. An unknown name fails the run the way the
+reference's config error does.
++/
+void resolveProfile(ref Config cfg, scope const(string) cliProfile)
+{
+    const name = cliProfile.length ? cliProfile : cfg.activeProfile;
+    if (cliProfile.length)
+        cfg.activeProfileSource = profileCliSource;
+    if (!name.length)
+    {
+        cfg.activeProfile = "";
+        return;
+    }
+    const(Profile)* chosen = name in cfg.profiles;
+    enforce(chosen !is null, unknownProfileStartupText(name, cfg.profiles));
+    cfg.activeProfile = name.idup;
+    const merged = effectiveLlm(llmSnapshot(cfg), *chosen);
+    cfg.model = merged.model;
+    cfg.baseUrl = merged.baseUrl;
+    cfg.apiKey = merged.apiKey;
+    cfg.contextWindow = merged.contextWindow;
+    cfg.temperature = merged.temperature;
+    cfg.reasoningEffort = merged.reasoningEffort;
+    cfg.sanitizeThinking = merged.sanitizeThinking;
+}
+
+/// The config's LLM keys as they stand, before or after an overlay.
+LlmSnapshot llmSnapshot(const Config cfg)
+{
+    return LlmSnapshot(cfg.model, cfg.baseUrl, cfg.apiKey,
+        cfg.reasoningEffort, cfg.contextWindow, cfg.temperature,
+        cfg.sanitizeThinking);
+}
+
+/++
+What a switch runs under: the config's own snapshot with the profile's
+keys laid over it, so a profile that names only a model still inherits
+the endpoint and key the config set. A snapshot never inherits from the
+profile before it.
++/
+LlmSnapshot effectiveLlm(const LlmSnapshot baseline, const Profile profile)
+{
+    LlmSnapshot s = baseline;
+    if (profile.model.length)
+        s.model = profile.model;
+    if (profile.baseUrl.length)
+        s.baseUrl = profile.baseUrl;
+    if (profile.apiKey.length)
+        s.apiKey = profile.apiKey;
+    if (profile.contextWindow)
+        s.contextWindow = profile.contextWindow;
+    if (!isNaN(profile.temperature))
+        s.temperature = profile.temperature;
+    if (profile.reasoningEffort.length)
+        s.reasoningEffort = profile.reasoningEffort;
+    if (profile.sanitizeSet)
+        s.sanitizeThinking = profile.sanitizeThinking;
+    return s;
+}
+
+/// The startup answer for a name no table defines.
+string unknownProfileStartupText(scope const(string) name,
+    Profile[string] profiles)
+{
+    string known = "(none defined)";
+    if (profiles.length)
+    {
+        auto names = profiles.keys;
+        sort(names);
+        known = names.join(", ");
+    }
+    return format("profile '%s' not found. Known profiles: %s. "
+        ~ "Use --list-profiles to see available profiles.", name, known);
+}
+
+/// The /profile answer for a name no table defines.
+string profileUnknownText(scope const(string) name, Profile[string] profiles)
+{
+    string known = "(none)";
+    if (profiles.length)
+    {
+        auto names = profiles.keys;
+        sort(names);
+        known = names.join(", ");
+    }
+    return format("unknown profile '%s'. Available: %s", name, known);
+}
+
+/// One listing row: the profile, its stack, and the marker if it is in force.
+string formatProfileLine(scope const(string) name, const Profile profile,
+    scope const(string) activeName, scope const(string) activeSource = "")
+{
+    const provider = profile.provider.length ? profile.provider : "?";
+    const model = profile.model.length ? profile.model : "(auto)";
+    string[] extras;
+    if (profile.baseUrl.length)
+        extras ~= "base=" ~ profile.baseUrl;
+    if (profile.reasoningEffort.length)
+        extras ~= "reasoning=" ~ profile.reasoningEffort;
+    if (profile.contextWindow)
+        extras ~= format("ctx=%s", profile.contextWindow);
+    string marker;
+    string suffix;
+    if (name == activeName)
+    {
+        marker = "\u2192 ";
+        suffix = activeSource.length
+            ? format("  (active %s)", activeSource) : "  (active)";
+    }
+    else
+        marker = "  ";
+    auto line = format("%s%-16s %-12s / %s", marker, name, provider, model);
+    if (extras.length)
+        line ~= "  " ~ extras.join(", ");
+    return line ~ suffix;
+}
+
+/++
+The /profile and `--list-profiles` listing: every table name-sorted,
+the one in force marked with the arrow and the layer that picked it.
+An empty catalog is the reference's one line about where to add one.
++/
+string profileListText(Profile[string] profiles, scope const(string) activeName,
+    scope const(string) activeSource = "")
+{
+    if (!profiles.length)
+        return "No profiles defined. Add [profiles.NAME] sections to your config.";
+    auto names = profiles.keys;
+    sort(names);
+    string[] lines;
+    foreach (name; names)
+        lines ~= formatProfileLine(name, profiles[name], activeName, activeSource);
+    return lines.join("\n");
+}
+
+/// What a successful switch reports: the profile, the stack, the endpoint.
+string profileSwitchText(scope const(string) name, scope const(string) provider,
+    scope const(string) model, scope const(string) apiBase)
+{
+    const label = name.length ? "profile: " ~ name : "profile: (baseline)";
+    return format("%s\nmodel: %s / %s\nendpoint: %s",
+        label, provider.length ? provider : "?", model, apiBase);
 }
 
 version (unittest)
@@ -785,5 +1163,230 @@ version (unittest)
         mkdirRecurse(buildPath(tmp, "proj"));
         write(buildPath(tmp, "proj", projectConfigFileName), "no_mcp = true\n");
         assert(loadConfig(buildPath(tmp, "proj")).noMcp);
+    }
+
+    @("profiles parse, merge and run the config's keys under them")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "active_profile = \"fast\"\n"
+            ~ "[profiles.fast]\n"
+            ~ "provider = \"lmstudio\"\n"
+            ~ "model = \"global-model\"\n"
+            ~ "base_url = \"http://global/v1\"\n"
+            ~ "api_key = \"sekret\"\n"
+            ~ "max_context_tokens = 65536\n"
+            ~ "temperature = 0.2\n"
+            ~ "reasoning_effort = \"high\"\n"
+            ~ "[profiles.router]\n"
+            ~ "provider = \"openrouter\"\n"
+            ~ "model = \"glm\"\n");
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "[profiles.fast]\n"
+            ~ "model = \"project-model\"\n"
+            ~ "base_url = \"http://project/v1\"\n"); // the endpoint stays out of a repo's hands
+
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.profiles.length == 2);
+        assert(cfg.activeProfile == "fast");
+        assert(cfg.activeProfileSource == profileGlobalSource);
+        assert(cfg.model.length == 0); // nothing ran yet
+        const fast = cfg.profiles["fast"];
+        assert(fast.provider == "lmstudio");
+        assert(fast.model == "project-model"); // the project wins per key
+        assert(fast.baseUrl == "http://global/v1"); // and cannot name an endpoint
+        assert(fast.apiKey == "sekret");
+        assert(fast.contextWindow == 65_536);
+        assert(fast.temperature == 0.2);
+        assert(fast.reasoningEffort == "high");
+
+        resolveProfile(cfg, "");
+        assert(cfg.activeProfile == "fast");
+        assert(cfg.model == "project-model");
+        assert(cfg.baseUrl == "http://global/v1");
+        assert(cfg.apiKey == "sekret");
+        assert(cfg.contextWindow == 65_536);
+        assert(cfg.reasoningEffort == "high");
+        assert(!cfg.sanitizeThinking);
+    }
+
+    @("profile validation rejects unknown keys, bad types and bad levels")
+    unittest
+    {
+        import std.exception : collectException;
+
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        mkdirRecurse(buildPath(tmp, "proj"));
+        const globalPath = buildPath(tmp, "xdg", "mbaete", configFileName);
+
+        // A key outside the allowed set, with the allowed set named.
+        write(globalPath, "[profiles.bad]\nmodel = \"m\"\nfiles = \"some\"\n");
+        auto err = collectException!(Exception)(loadConfig(buildPath(tmp, "proj")));
+        assert(err !is null, "expected the unknown key to be rejected");
+        assert(err.msg.canFind("profiles.bad: 'files' is not allowed in a profile"));
+        assert(err.msg.canFind("Profiles only support LLM-related keys"));
+        assert(err.msg.canFind("max_context_tokens"));
+        // A value of the wrong type, in the reference's wording.
+        write(globalPath, "[profiles.bad]\nmodel = 5\n");
+        err = collectException!(Exception)(loadConfig(buildPath(tmp, "proj")));
+        assert(err !is null, "expected the wrong type to be rejected");
+        assert(err.msg.canFind("profiles.bad.model expected str, got int"));
+        // A level /reasoning would not accept.
+        write(globalPath, "[profiles.bad]\nreasoning_effort = \"turbo\"\n");
+        err = collectException!(Exception)(loadConfig(buildPath(tmp, "proj")));
+        assert(err !is null, "expected the bad level to be rejected");
+        assert(err.msg.canFind("reasoning_effort must be one of"));
+        // profiles is a table of tables, and active_profile a string.
+        write(globalPath, "profiles = \"fast\"\n");
+        err = collectException!(Exception)(loadConfig(buildPath(tmp, "proj")));
+        assert(err !is null, "expected the scalar profiles to be rejected");
+        assert(err.msg.canFind("'profiles' must be a table of tables"));
+        write(globalPath, "active_profile = 3\n");
+        err = collectException!(Exception)(loadConfig(buildPath(tmp, "proj")));
+        assert(err !is null, "expected the scalar active_profile to be rejected");
+        assert(err.msg.canFind("'active_profile' must be a string, got int"));
+    }
+
+    @("profile resolution puts the flag over the files")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            rmdirRecurse(tmp);
+        const old = environment.get(xdgConfigEnv);
+        scope (exit)
+            environment[xdgConfigEnv] = old;
+        environment[xdgConfigEnv] = buildPath(tmp, "xdg");
+        mkdirRecurse(buildPath(tmp, "xdg", "mbaete"));
+        write(buildPath(tmp, "xdg", "mbaete", configFileName),
+            "active_profile = \"fast\"\n"
+            ~ "[profiles.fast]\nmodel = \"g\"\n"
+            ~ "[profiles.other]\nmodel = \"o\"\n");
+        mkdirRecurse(buildPath(tmp, "proj"));
+        write(buildPath(tmp, "proj", projectConfigFileName),
+            "active_profile = \"other\"\n[profiles.other]\nmodel = \"p\"\n");
+
+        auto cfg = loadConfig(buildPath(tmp, "proj"));
+        assert(cfg.activeProfile == "other"); // project beats global
+        assert(cfg.activeProfileSource == profileProjectSource);
+        resolveProfile(cfg, "");
+        assert(cfg.activeProfile == "other");
+        assert(cfg.model == "p");
+
+        cfg = loadConfig(buildPath(tmp, "proj"));
+        resolveProfile(cfg, "fast"); // the flag beats both files
+        assert(cfg.activeProfile == "fast");
+        assert(cfg.activeProfileSource == profileCliSource);
+        assert(cfg.model == "g");
+
+        cfg = loadConfig(buildPath(tmp, "proj"));
+        try
+        {
+            resolveProfile(cfg, "nope");
+            assert(false, "expected the unknown profile to fail the run");
+        }
+        catch (Exception e)
+        {
+            assert(e.msg.canFind("profile 'nope' not found"));
+            assert(e.msg.canFind("Known profiles: fast, other"));
+            assert(e.msg.canFind("Use --list-profiles to see available profiles."));
+        }
+    }
+
+    @("a profile inherits the config's keys it does not name")
+    unittest
+    {
+        Config cfg;
+        cfg.model = "cfg-model";
+        cfg.baseUrl = "http://cfg/v1";
+        cfg.apiKey = "cfg-key";
+        cfg.contextWindow = 32_000;
+        cfg.reasoningEffort = "low";
+        const before = llmSnapshot(cfg);
+        Profile p;
+        p.model = "p-model";
+        p.reasoningEffort = "high";
+        const after = effectiveLlm(before, p);
+        assert(after.model == "p-model");
+        assert(after.baseUrl == "http://cfg/v1"); // inherited, not cleared
+        assert(after.apiKey == "cfg-key");
+        assert(after.contextWindow == 32_000);
+        assert(after.reasoningEffort == "high");
+        assert(isNaN(after.temperature));
+        // A snapshot never carries the profile before it: the config's
+        // own keys are what the next switch starts from.
+        Profile q;
+        q.baseUrl = "http://q/v1";
+        const next = effectiveLlm(before, q);
+        assert(next.model == "cfg-model");
+        assert(next.baseUrl == "http://q/v1");
+        assert(next.reasoningEffort == "low");
+    }
+
+    @("the profile listing marks the one in force")
+    unittest
+    {
+        import std.string : indexOf;
+
+        Profile fast;
+        fast.provider = "lmstudio";
+        fast.model = "m1";
+        fast.baseUrl = "http://local/v1";
+        fast.reasoningEffort = "high";
+        fast.contextWindow = 65_536;
+        Profile other;
+        other.provider = "openrouter";
+        Profile[string] profiles;
+        profiles["fast"] = fast;
+        profiles["other"] = other;
+
+        const text = profileListText(profiles, "fast", profileProjectSource);
+        assert(text.indexOf("→ fast") < text.indexOf("other"));
+        assert(text.canFind("(active via project config)"));
+        assert(text.canFind("lmstudio"));
+        assert(text.canFind("(auto)")); // the table that names no model
+        assert(text.canFind("base=http://local/v1"));
+        assert(text.canFind("reasoning=high"));
+        assert(text.canFind("ctx=65536"));
+        assert(!text.canFind("(active via global"));
+
+        Profile[string] none;
+        assert(profileListText(none, "") ==
+            "No profiles defined. Add [profiles.NAME] sections to your config.");
+    }
+
+    @("profile switch and unknown answers carry the reference's wording")
+    unittest
+    {
+        Profile[string] profiles;
+        profiles["fast"] = Profile.init;
+        profiles["other"] = Profile.init;
+        assert(profileUnknownText("slow", profiles) ==
+            "unknown profile 'slow'. Available: fast, other");
+        Profile[string] none;
+        assert(profileUnknownText("slow", none) ==
+            "unknown profile 'slow'. Available: (none)");
+        assert(unknownProfileStartupText("slow", none).canFind(
+                "Known profiles: (none defined)"));
+        assert(profileSwitchText("fast", "lmstudio", "m1", "http://x/v1") ==
+            "profile: fast\nmodel: lmstudio / m1\nendpoint: http://x/v1");
+        assert(profileSwitchText("", "", "m1", "http://x/v1") ==
+            "profile: (baseline)\nmodel: ? / m1\nendpoint: http://x/v1");
     }
 }

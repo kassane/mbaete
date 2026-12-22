@@ -105,7 +105,7 @@ metaprograms, and tools past read, write, edit, delete, list, grep,
 `think`, `todo`, `outline`, `use_skill`, `fetch_url`, `view_image`,
 `snapshot` and the command tools behind `--commands` (`run_command`,
 `run_shell_command`, `run_python`). The REPL is missing `/audit`,
-`/goal`, `/init`, `/loop`, `/loops`, `/profile`, `/simplify` and
+`/goal`, `/init`, `/loop`, `/loops`, `/simplify` and
 `/unloop`. The context gauge sizes requests from bytes, so it stays
 approximate.
 

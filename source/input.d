@@ -114,6 +114,8 @@ enum CommandInfo[string] inputCommands = [
         "[name|-]", "model",
         [CommandOption("--fav [ID]", "Toggle favorite for the current or given model")]),
     "/new": clearInfo,
+    "/profile": CommandInfo("Switch LLM profile (no arg = list, - = revert)",
+        "[name]"),
     "/quit": exitInfo,
     "/reasoning": CommandInfo("Set the reasoning effort for the session (no arg = show, - = revert)",
         "[level|-]", "reasoning"),
@@ -336,6 +338,14 @@ version (unittest)
         const text = commandHelp();
         assert(text.canFind("/model [name|-]"));
         assert(text.canFind("/reasoning [level|-]"));
+    }
+
+    @("profile is registered for scripts as well as the REPL")
+    unittest
+    {
+        assert(inputCommands["/profile"].arg == "[name]");
+        assert(!inputCommands["/profile"].replOnly);
+        assert(commandHelp().canFind("/profile [name]"));
     }
 
     @("the canonical checkpoint and whitelist commands are all listed")

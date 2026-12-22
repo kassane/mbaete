@@ -41,6 +41,10 @@ struct CliOptions
     string model;
     string baseUrl;
     string apiKey;
+    /// Named profile from config (`[profiles.NAME]`); empty = the file's pick.
+    string profile;
+    /// Print the available profiles and exit.
+    bool listProfiles;
     double temperature = double.nan; // unset: config, then provider default
     uint maxTurns = defaultMaxTurns;
     uint maxOutputKb = defaultMaxOutputBytes / 1024;
@@ -112,6 +116,10 @@ CliOptions parseCli(string[] args)
             &opts.apiKey,
             "temperature", "sampling temperature (overrides config)",
             &opts.temperature,
+            "profile", "select a named LLM profile from config ([profiles.NAME])",
+            &opts.profile,
+            "list-profiles", "print available profiles and exit",
+            &opts.listProfiles,
             "max-turns", "maximum agent loop iterations", &opts.maxTurns,
             "sanitize-thinking", "strip leaked thinking markers from answers",
             &opts.sanitizeThinking,
@@ -234,6 +242,8 @@ Provider and model:
   --base-url BASE_URL     server base URL (overrides config)
   --api-key API_KEY       API key for the provider (overrides env and config)
   --temperature N         sampling temperature (overrides config)
+  --profile NAME          Select a named LLM profile from config (defined in
+                          [profiles.NAME]).
 
 Secrets:
   --encrypt-secrets       mask credential tokens before they reach the
@@ -279,6 +289,7 @@ Filesystem:
 Output and setup:
   --color                 Force ANSI color even when stderr is not a TTY.
   --no-color              Disable ANSI color even when stderr is a TTY.
+  --list-profiles         Print available profiles and exit.
 
 Management commands:
   mbaete skills add [--global] <name-or-URL>   install skills from a git URL or the library
@@ -339,6 +350,17 @@ version (unittest)
     {
         assert(parseCli(["m", "--no-cache"]).noCache);
         assert(!parseCli(["m"]).noCache);
+    }
+
+    @("cli parses the profile flags")
+    unittest
+    {
+        const o = parseCli(["m", "--profile", "fast", "--list-profiles"]);
+        assert(o.profile == "fast");
+        assert(o.listProfiles);
+        assert(!parseCli(["m"]).listProfiles);
+        assert(helpText.canFind("--profile NAME"));
+        assert(helpText.canFind("--list-profiles"));
     }
 
     @("cli maps the files vocabulary")
