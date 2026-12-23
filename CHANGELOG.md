@@ -18,6 +18,20 @@ Added:
   this session -- with the reason it could not when it does not. A
   one-shot script runs it the same way and keeps only the last answer.
 
+- `/simplify` (`source/input.d`, `source/app.d`, `source/ui.d`,
+  `source/tools.d`, `source/spinner.d`, `source/secrets.d`): three
+  read-only reviewers run in parallel over their own copies of the
+  session state -- fresh scratchpad, checklist and file guard, schemas
+  cut to the read-only tools, no snapshot or rolling summary -- each
+  with a quiet view feeding one spinner that shows all three live.
+  Their prose reports are trimmed to the cap on a codepoint boundary
+  and become the one turn the session then runs, which inspects,
+  edits, validates and answers under the `/simplify` transcript label.
+  Ctrl-C raises a shared cancel flag the reviewers read at their turn
+  boundary and the batch aborts with `interrupted, simplify aborted.`;
+  a reviewer that throws comes back as unavailable advice instead of
+  failing the command.
+
 ## 0.4.2 (2026-12-22)
 
 Added:

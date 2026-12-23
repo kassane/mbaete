@@ -430,6 +430,11 @@ struct TurnView
     bool cleanThinking;
     /// Style progress lines when the stream is a terminal.
     bool color;
+    /// Skip the per-turn request spinner: while a batch of side loops
+    /// runs, one outside spinner owns the line.
+    bool quiet;
+    /// Turn and tool events for a live progress board; null stays silent.
+    void delegate(size_t turn, const(string) tool) onEvent;
 
     /// One plain progress line.
     void line(const(string) text)

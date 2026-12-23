@@ -2,9 +2,11 @@
 module mbaete.input;
 
 import std.algorithm : canFind, endsWith, sort, startsWith;
+import std.ascii : isWhite;
 import std.array : join, replicate;
 import std.format : format;
 import std.string : fromStringz, indexOf, splitLines, strip, toLower;
+import std.utf : validate;
 
 import core.sys.posix.sys.utsname : uname, utsname;
 
@@ -83,6 +85,12 @@ enum initRetryAbortText = "interrupted, /init retry aborted.";
 /// The transcript row the retry pass leaves behind.
 enum initRetryLabel = "/init pass 4 (retry)";
 
+/// The command that runs three read-only reviewers, then simplifies.
+enum simplifyCommand = "/simplify";
+
+/// What /simplify says when the reviewers are cut short.
+enum simplifyAbortText = "interrupted, simplify aborted.";
+
 /// The character count AGENTS.md aims for: a preference, never a cap.
 enum agentsMdTarget = 3000;
 
@@ -100,6 +108,149 @@ enum learnPrompt = "Review this session for concrete mistakes, confusions, or su
     ~ "contents, or one-off task status. Keep MEMORY.md short (bulleted notes). "
     ~ "For detailed topics, create separate files in `.mbaete/memory/` and "
     ~ "reference them from MEMORY.md. If there is nothing worth noting, say so.";
+
+/++
+Reviewer turn cap and report cap for /simplify: the reviewers are
+bounded loops, and their advice is prose the main prompt embeds.
++/
+/// The turn cap each reviewer's loop runs under.
+enum simplifyReviewerMaxTurns = 30;
+/// The byte cap one report is cut to before the prompt embeds it.
+enum simplifyReportCharLimit = 12_000;
+
+/// The tools a read-only reviewer may call, sorted for the refusal text.
+immutable string[] simplifyReviewerTools = [
+    "grep", "list_files", "outline", "read_file", "read_multiple_files",
+    "think", "todo",
+];
+
+/// One review lens: its name as the reports label it, and its brief.
+struct SimplifyLens
+{
+    string name; /// appears in the prompt and the report separators
+    string brief; /// what this lens alone looks for
+}
+
+/// The three lenses, in the order their reports are rendered.
+immutable SimplifyLens[] simplifyLenses = [
+    SimplifyLens("local",
+        "Find small, local ways to delete or straighten code: redundant "
+        ~ "branches, temporary state, wrappers, indirection, or verbose "
+        ~ "language constructs. Prefer changes contained in one function or file."),
+    SimplifyLens("reuse",
+        "Find code that can be removed by calling an existing project helper or "
+        ~ "by reusing a result already computed on the same path. Verify that "
+        ~ "call order, errors, mutation, ownership, and logging stay the same. "
+        ~ "Do not propose a new shared abstraction."),
+    SimplifyLens("contracts",
+        "Map the behavior that candidate simplifications must preserve. Inspect "
+        ~ "callers and tests for public contracts, edge cases, side effects, "
+        ~ "error boundaries, ordering, concurrency, and platform behavior. Flag "
+        ~ "risky ideas and suggest the smallest checks that would catch breakage."),
+];
+
+/++
+The reviewers' system prompt: read-only, conservative, prose findings
+under fixed headings, and "No safe simplification" a valid answer.
++/
+enum simplifyReviewerSystem = "You are a read-only reviewer helping simplify an existing project without "
+    ~ "changing its behavior. First inspect the workspace instructions, then the target "
+    ~ "code, its callers, and relevant tests. Discover the project's language and "
+    ~ "conventions instead of assuming them.\n\n"
+    ~ "Be conservative. Favor deletion and direct local code over new helpers, layers, "
+    ~ "or architecture. Do not propose dependency changes, public API changes, test "
+    ~ "weakening, broad redesigns, or changes spanning unrelated areas. If safety is "
+    ~ "unclear, report the uncertainty instead of guessing. Do not edit files.\n\n"
+    ~ "Return concise plain text with at most three findings, best first. For each use "
+    ~ "these simple headings: Location, Change, Why simpler, Preserve, Risk, Validate. "
+    ~ "Use exact file paths and symbols. A finding must describe one bounded change, not "
+    ~ "a refactoring campaign. It is valid and useful to return \"No safe simplification\" "
+    ~ "after stating what you inspected.";
+
+/// What the reviewers review when the command named no focus.
+enum simplifyBroadScope = "Review the current workspace broadly. Inspect existing implementation "
+    ~ "code, not only the most obvious or recently touched file, while keeping "
+    ~ "recommendations concrete enough for one simplification pass.";
+
+/// The scope line every simplify prompt carries: the focus, or the broad ask.
+string simplifyScopeText(const(string) focus)
+{
+    return focus.length ? focus : simplifyBroadScope;
+}
+
+/// One reviewer's task: its lens, its brief, and the scope it works under.
+string simplifyReviewerPrompt(const SimplifyLens lens, const(string) focus)
+{
+    return "Review lens: " ~ lens.name ~ "\n\n"
+        ~ lens.brief ~ "\n\n"
+        ~ "Scope requested by the user:\n" ~ simplifyScopeText(focus) ~ "\n\n"
+        ~ "Follow the review steps in the system message. Stay within this lens; "
+        ~ "do not duplicate the other reviewers' jobs. If the area is already "
+        ~ "appropriately simple, say what you inspected and why you would leave it "
+        ~ "alone.";
+}
+
+/++
+One reviewer's answer as the main prompt embeds it: stripped, cut to
+the cap on a codepoint boundary (a sliced lead byte would poison the
+JSON the prompt is serialized into), and said so when it was cut.
++/
+string trimSimplifyReport(const(string) report)
+{
+    const stripped = report.strip();
+    if (!stripped.length)
+        return "The reviewer returned no usable report.";
+    if (stripped.length <= simplifyReportCharLimit)
+        return stripped;
+    auto cut = simplifyReportCharLimit;
+    while (cut > 0 && (cast(ubyte) stripped[cut] & 0xC0) == 0x80)
+        --cut;
+    while (cut > 0 && isWhite(stripped[cut - 1]))
+        --cut;
+    return stripped[0 .. cut] ~ "\n[report truncated]";
+}
+
+/// The three reports, each under its lens's separator, in lens order.
+string simplifyReportsText(const(string)[] reports)
+{
+    assert(reports.length == simplifyLenses.length);
+    string text;
+    foreach (i, lens; simplifyLenses)
+    {
+        if (text.length)
+            text ~= "\n\n";
+        text ~= "--- " ~ lens.name ~ " reviewer ---\n" ~ reports[i];
+    }
+    return text;
+}
+
+/++
+The task the main agent runs after the reviewers: their reports as
+advice to interpret, the scope, and the rules the edits must keep.
++/
+string simplifyMainPrompt(const(string) focus, const(string) reports)
+{
+    return "Simplify the project now, using the three independent reviewer reports below as "
+        ~ "advice. The local and reuse reviewers propose bounded changes; the contracts "
+        ~ "reviewer identifies behavior and risks. Reports may overlap, disagree, be "
+        ~ "incomplete, or be wrong. Interpret them; do not parse them as a protocol.\n\n"
+        ~ "Scope requested by the user:\n" ~ simplifyScopeText(focus) ~ "\n\n"
+        ~ reports ~ "\n\n"
+        ~ "Inspect the referenced code yourself before editing. Reconcile duplicates and "
+        ~ "disagreements using the actual implementation, its callers, tests, project "
+        ~ "instructions, and the contracts review. Rank ideas by safety and code removed. "
+        ~ "Apply only small, high-confidence, behavior-preserving simplifications directly "
+        ~ "to the current workspace; do not merely list proposals. Prefer changes within "
+        ~ "one function or file, and normally reject an idea that needs more than two files.\n\n"
+        ~ "Preserve user changes and public behavior. Do not introduce a new abstraction, "
+        ~ "dependency, or architectural layer; change public APIs; weaken tests; or bundle "
+        ~ "unrelated cleanup. Skip suggestions whose benefit or safety does not survive "
+        ~ "inspection. A successful run may make no changes.\n\n"
+        ~ "Run the relevant formatter, tests, lint, build, or other checks defined by the "
+        ~ "project. Fix regressions you introduced or revert the unsafe change. In the final "
+        ~ "answer, summarize what changed, what validation passed, and any notable reviewer "
+        ~ "ideas you deliberately rejected. Do not output JSON.";
+}
 
 /++
 The platform line the scan prompt opens with: the OS name as uname
@@ -292,6 +443,8 @@ enum CommandInfo[string] inputCommands = [
     "/remember": CommandInfo("Add a durable project fact to AGENTS.md", "<text>"),
     "/restore": CommandInfo("Summarize & collapse since checkpoint"),
     "/save": CommandInfo("Set a context checkpoint", "[label]"),
+    simplifyCommand: CommandInfo(
+        "Run four reviewers, then simplify and validate the code", "[focus]"),
     "/status": CommandInfo("Show session stats (model, context, tools, mode)"),
     "/tools": CommandInfo("List all available tools"),
     "/unsave": CommandInfo("Cancel active checkpoint"),
@@ -638,6 +791,52 @@ version (unittest)
         assert(btwNeedsTty.startsWith("error: "));
         assert(btwAbortText.endsWith("conversation is unchanged."));
         assert(continueHistoryLabel == "(continued)");
+    }
+
+    @("/simplify carries the lenses, the prompts and the report trim")
+    unittest
+    {
+        const info = inputCommands[simplifyCommand];
+        assert(info.arg == "[focus]");
+        assert(!info.replOnly); // a one-shot script may simplify too
+        assert(commandHelp().canFind("/simplify [focus]"));
+        // the three lenses, in the order their reports are rendered
+        assert(simplifyLenses.length == 3);
+        assert(simplifyLenses[0].name == "local");
+        assert(simplifyLenses[1].name == "reuse");
+        assert(simplifyLenses[$ - 1].name == "contracts");
+        assert(simplifyReviewerSystem.canFind("Do not edit files."));
+        assert(simplifyReviewerSystem.canFind("No safe simplification"));
+        assert(simplifyScopeText("src/").canFind("src/"));
+        assert(simplifyScopeText("").canFind("broadly"));
+        const reviewer = simplifyReviewerPrompt(simplifyLenses[0], "src/");
+        assert(reviewer.canFind("Review lens: local"));
+        assert(reviewer.canFind("Scope requested by the user:\nsrc/"));
+        const reports = simplifyReportsText(["r1", "r2", "r3"]);
+        assert(reports.canFind("--- local reviewer ---\nr1"));
+        assert(reports.canFind("--- contracts reviewer ---\nr3"));
+        const main = simplifyMainPrompt("src/", reports);
+        assert(main.canFind("Simplify the project now"));
+        assert(main.canFind("--- reuse reviewer ---\nr2"));
+        assert(main.canFind("Do not output JSON."));
+        assert(simplifyAbortText == "interrupted, simplify aborted.");
+        assert(simplifyReviewerTools[0] == "grep"); // sorted, as the refusal says
+        assert(simplifyReviewerTools[$ - 1] == "todo");
+    }
+
+    @("a reviewer report trims to the cap on a codepoint boundary")
+    unittest
+    {
+        assert(trimSimplifyReport("") == "The reviewer returned no usable report.");
+        assert(trimSimplifyReport("  ok  ") == "ok");
+        // 2-byte codepoints straddle the cap: the cut must not split one
+        const big = replicate("\u00e9", simplifyReportCharLimit / 2 + 10);
+        const cut = trimSimplifyReport(big);
+        assert(cut.endsWith("\n[report truncated]"));
+        const kept = cut[0 .. $ - "\n[report truncated]".length];
+        assert(kept.length <= simplifyReportCharLimit);
+        validate(kept); // no sliced lead byte reaches the prompt
+        assert(kept.length < big.length);
     }
 
     @("help lists the registry with the shared descriptions on one row")

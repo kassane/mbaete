@@ -1,6 +1,8 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.secrets;
 
+import core.sync.mutex : Mutex;
+
 import std.algorithm.searching : startsWith;
 import std.algorithm.sorting : sort;
 import std.array : appender, join;
@@ -95,6 +97,8 @@ final class SecretShield
     private SecretPattern[] patterns;
     /// Ciphertext this session emitted -> the value behind it.
     private string[string] registry;
+    /// Guards the registry: side-loop threads mask and unmask at once.
+    private Mutex registryLock;
     private bool dead;
 
     /++
@@ -103,6 +107,7 @@ final class SecretShield
     +/
     this(const(string) keyHex, const(string) tweak, SecretPattern[] extra)
     {
+        registryLock = new Mutex;
         key = keyHex.length ? decodeKey(keyHex) : randomKey();
         this.tweak = tweak is null ? "" : tweak.idup;
         patterns = builtInPatterns ~ extra;
@@ -140,17 +145,22 @@ final class SecretShield
     +/
     string reverseKnown(const(string) text)
     {
-        if (dead || registry.length == 0)
+        if (dead)
             return text;
-        // Longest first: were a shorter ciphertext ever to sit inside a
-        // longer one, replacing it first would corrupt the longer one and
-        // the real value would never come back.
-        string result = text;
-        auto ciphers = registry.keys;
-        sort!((a, b) => a.length > b.length)(ciphers);
-        foreach (cipher; ciphers)
-            result = result.replace(cipher, registry[cipher]);
-        return result;
+        synchronized (registryLock)
+        {
+            if (registry.length == 0)
+                return text;
+            // Longest first: were a shorter ciphertext ever to sit inside a
+            // longer one, replacing it first would corrupt the longer one and
+            // the real value would never come back.
+            string result = text;
+            auto ciphers = registry.keys;
+            sort!((a, b) => a.length > b.length)(ciphers);
+            foreach (cipher; ciphers)
+                result = result.replace(cipher, registry[cipher]);
+            return result;
+        }
     }
 
     /++
@@ -246,7 +256,8 @@ private:
                 if (!body.length)
                     return token;
                 const replacement = p.prefix ~ fakeBody(body);
-                registry[replacement] = token;
+                synchronized (registryLock)
+                    registry[replacement] = token;
                 return replacement;
             }
         return token;

@@ -8,6 +8,7 @@ import std.datetime : MonoTime;
 import std.format : format;
 import std.stdio : stderr;
 import std.string : indexOf, strip;
+import core.sync.mutex : Mutex;
 import core.thread : Thread;
 
 import mbaete.ui : colorFor, consoleWrites;
@@ -106,19 +107,36 @@ final class Spinner
     private MonoTime epoch;
     private string label;
     private bool color;
+    /// Guards `label`: a progress board on another thread retitles the
+    /// spinner while the redraw thread reads it.
+    private Mutex labelLock;
+
+    /// The lock comes up with the spinner; a field initializer would be
+    /// constant-folded into the pthread call.
+    this()
+    {
+        labelLock = new Mutex;
+    }
 
     /// Begin animating `label` on stderr.
     void start(const string label)
     {
         if (!consoleWrites(stderr))
             return;
-        this.label = label;
+        setLabel(label);
         this.color = colorFor(stderr);
         epoch = MonoTime.currTime();
         atomicStore(stopped, false);
         draw();
         worker = new Thread(&loop);
         worker.start();
+    }
+
+    /// Retitle a running spinner; a caller on any thread may do this.
+    void setLabel(const string label)
+    {
+        synchronized (labelLock)
+            this.label = label;
     }
 
     /// End the animation and erase its line.
@@ -144,7 +162,10 @@ final class Spinner
     private void draw()
     {
         const seconds = (MonoTime.currTime() - epoch).total!"msecs" / 1000.0;
-        stderr.write(lineClear ~ spinnerText(seconds, label, color));
+        string text;
+        synchronized (labelLock)
+            text = spinnerText(seconds, label, color);
+        stderr.write(lineClear ~ text);
     }
 }
 

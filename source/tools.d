@@ -150,6 +150,10 @@ struct ToolContext
     bool shellAllowed;
     /// Whitelist mode: command name -> absolute path, resolved at startup.
     string[string] resolvedCommands;
+    /// Tool names this context may dispatch; empty allows every tool a
+    /// request offers. A restricted loop sets it so a model that invents
+    /// a call outside its schemas still gets the refusal.
+    const(string)[] allowedTools;
 }
 
 /++
@@ -184,6 +188,18 @@ private ThinkingState thinkingOf(const(ToolContext) ctx) @trusted
 private TodoState todoOf(const(ToolContext) ctx) @trusted
 {
     return cast(TodoState) ctx.todo;
+}
+
+/++
+The refusal a restricted loop gives a tool outside its allowlist: the
+name, then the tools that run here, sorted the way the message promises.
++/
+string toolDenied(const(string) name, const(const(string)[]) allowed)
+{
+    auto names = allowed.dup;
+    names.sort();
+    return format("error: tool '%s' is not available in this isolated run; "
+        ~ "available tools: %s", name, names.join(", "));
 }
 
 /++
@@ -2817,6 +2833,17 @@ version (unittest)
         catch (Exception)
         {
         }
+    }
+
+    @("a restricted loop refuses a tool outside its allowlist")
+    unittest
+    {
+        const msg = toolDenied("write_file", ["grep", "read_file"]);
+        assert(msg == "error: tool 'write_file' is not available in this "
+            ~ "isolated run; available tools: grep, read_file");
+        // the names come out sorted even when the list was not
+        const sorted = toolDenied("x", ["todo", "grep"]);
+        assert(sorted.canFind("grep, todo"));
     }
 
     @("schemas advertise the built-in tools")

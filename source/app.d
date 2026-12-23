@@ -1,7 +1,7 @@
 /++ SPDX-License-Identifier: Apache-2.0 ++/
 module mbaete.app;
 
-import std.algorithm : canFind, sort, startsWith;
+import std.algorithm : any, canFind, sort, startsWith;
 import std.array : join, replicate, split;
 import std.conv : ConvException, to;
 import std.format : format;
@@ -14,6 +14,10 @@ import core.sys.posix.fcntl : F_GETFL, F_SETFL, O_NONBLOCK, fcntl;
 import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
 import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
+import core.atomic : atomicLoad, atomicStore;
+import core.sync.mutex : Mutex;
+import core.thread : Thread;
+import core.time : MonoTime, msecs;
 import std.file : getcwd, isDir;
 import std.path : buildPath;
 import std.string : indexOf, splitLines, strip, toLower;
@@ -36,12 +40,15 @@ import mbaete.config : Config, LlmSnapshot, Profile, effectiveLlm,
     profileListText, profileSwitchText, profileUnknownText, resolveProfile,
     runtimeDirName;
 import mbaete.secrets : SecretShield;
-import mbaete.input : CommandOutcome, ParsedInput, btwAbortText, btwCommand,
+import mbaete.input : CommandOutcome, ParsedInput, SimplifyLens, btwAbortText, btwCommand,
     btwNeedsTty, btwUsage, commandHelp, compactDropFlag, continueCommand,
     continueHistoryLabel, initAbortText, initCommand, initEnrichPrompt,
     initPassLabel, initPrompt, initRetryAbortText, initRetryLabel,
     initRetryPrompt, initWritePrompt, isCommandScript, learnCommand,
     learnPrompt, parseInputLine, replOnlyCommand, replOnlyText,
+    simplifyAbortText, simplifyCommand, simplifyLenses, simplifyMainPrompt,
+    simplifyReportsText, simplifyReviewerMaxTurns, simplifyReviewerPrompt,
+    simplifyReviewerSystem, simplifyReviewerTools, trimSimplifyReport,
     unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
@@ -64,7 +71,7 @@ import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
     shellGateError, snapshotOf, summariesOf,
-    toolSchemas;
+    toolDenied, toolSchemas;
 import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor,
     colorPolicy, consoleWrites, errorBlock,
     escapeKey, header, hintLine, interruptedLine, isTerminal, prompt,
@@ -1382,6 +1389,37 @@ int main(string[] args)
             question = learnPrompt;
             label = learnCommand;
         }
+        else if (parsed.isCommand && parsed.cmd == simplifyCommand)
+        {
+            // The reviewers run here, before the turn: their reports are
+            // the task the session then answers as one turn, so the echo
+            // lands first and the batch gets the line to itself.
+            if (!echoedOnStdout)
+                stdout.writeln(promptEcho(typed, colorFor(stdout)));
+            skipEcho = true;
+            interruptRequested = false; // an interrupt spent last turn is not owed
+            ctrlCArmed = false;
+            bool interrupted;
+            string prepared;
+            try
+            {
+                prepared = prepareSimplify(parsed.cmdArg, provider, schemas,
+                    ctx, contextBudget, view, interrupted);
+            }
+            catch (Exception e)
+            {
+                stderr.writeln(errorBlock("error: simplify failed: " ~ e.msg,
+                    colorFor(stderr)));
+                continue;
+            }
+            if (interrupted)
+            {
+                interruptRequested = false; // the warning already said it
+                continue;
+            }
+            question = prepared;
+            label = simplifyCommand;
+        }
         else if (parsed.isCommand && parsed.cmd == initCommand)
         {
             // /init clears the conversation and runs its passes here
@@ -1549,6 +1587,31 @@ private int runInputScript(const(string) text, ref Provider provider,
             question = learnPrompt;
             label = learnCommand;
         }
+        else if (parsed.isCommand && parsed.cmd == simplifyCommand)
+        {
+            // The reviewers run here too; a batch that fails ends the
+            // script the way a failed turn does, and one cut short
+            // leaves the script to its next line.
+            bool interrupted;
+            string prepared;
+            try
+            {
+                prepared = prepareSimplify(parsed.cmdArg, provider, schemas,
+                    ctx, contextBudget, view, interrupted);
+            }
+            catch (Exception e)
+            {
+                view.error("error: simplify failed: " ~ e.msg);
+                return 1;
+            }
+            if (interrupted)
+            {
+                interruptRequested = false;
+                continue;
+            }
+            question = prepared;
+            label = simplifyCommand;
+        }
         else if (parsed.isCommand && parsed.cmd == initCommand)
         {
             // The passes run here too, with the same stderr progress and
@@ -1652,6 +1715,22 @@ private int runTask(const(string) task, ref Provider provider,
 }
 
 /++
+What a caller outside the normal session path needs from a run: a flag
+another thread raises to stop it, and where to report the turn cap.
++/
+private struct LoopExtras
+{
+    shared(bool)* cancel; /// polled at turn boundaries; null = none
+    bool* exhausted; /// set when the cap ends the run; null = none
+
+    /// True once the cancel flag this run carries was raised.
+    bool cancelled()
+    {
+        return cancel !is null && atomicLoad(*cancel);
+    }
+}
+
+/++
 Drive the model until it answers without tool calls or the turn cap hits.
 Assistant text is sanitized on the way in, so neither history nor the
 printed answer carries leaked markers. Every requested tool runs through
@@ -1665,7 +1744,7 @@ unprinted, or empty when the cap hit first.
 +/
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     JSONValue schemas, const ToolContext ctx, uint maxTurns,
-    size_t contextBudget, TurnView view)
+    size_t contextBudget, TurnView view, LoopExtras extras = LoopExtras.init)
 {
     // A $skill-name in the newest user message activates its skills as a
     // synthetic tool-call turn before the model sees the request.
@@ -1673,22 +1752,27 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     LoopGuard guard;
     foreach (turn; 0 .. maxTurns)
     {
-        if (interruptRequested)
+        if (interruptRequested || extras.cancelled())
         {
             // Ctrl-C landed while a tool ran: the batch already landed in
             // history, so stop before the next request. The caller turns
-            // the flag into one "interrupted" line.
+            // the flag into one "interrupted" line. A run carrying a
+            // cancel flag stops the same way when its watcher raises it.
             debug stderr.writeln("[debug] interrupt stops the turn");
             throw new Exception("interrupted");
         }
         injectSnapshotHistory(messages, snapshotOf(ctx));
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
                 contextBudget / bytesPerToken, view.color));
+        if (view.onEvent !is null)
+            view.onEvent(turn + 1, null);
         // The request spinner rides on stderr while the model thinks; a
-        // turn that throws still takes its line away.
-        auto spinner = new Spinner;
-        scope (exit) spinner.stop();
-        spinner.start(format("Thinking (turn %s/%s)", turn + 1, maxTurns));
+        // turn that throws still takes its line away. A quiet view runs
+        // without one: an outside spinner owns the line instead.
+        auto spinner = view.quiet ? null : new Spinner;
+        scope (exit) if (spinner !is null) spinner.stop();
+        if (spinner !is null)
+            spinner.start(format("Thinking (turn %s/%s)", turn + 1, maxTurns));
         const summaryFallback = ctx.summaries !is null
             ? ctx.summaries.fullSummary() : null;
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget,
@@ -1715,23 +1799,32 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
 
         foreach (call; reply.toolCalls)
         {
+            // A restricted context refuses anything outside its list even
+            // when the model invents the call without a schema for it.
+            const denied = ctx.allowedTools.length
+                && !ctx.allowedTools.canFind(call.name);
             const verdict = guard.inspect(call.name, call.arguments,
                 isMutatingTool(call.name)
                     || (ctx.mcp !is null && ctx.mcp.isMutating(call.name)));
             view.toolCall(call.name, call.arguments);
+            if (view.onEvent !is null)
+                view.onEvent(0, call.name);
             auto elapsed = StopWatch(AutoStart.yes);
-            auto result = verdict.suppress ? verdict.reason : runTool(call, ctx);
-            if (!verdict.suppress && ctx.snapshot !is null)
+            auto result = denied ? toolDenied(call.name, ctx.allowedTools)
+                : verdict.suppress ? verdict.reason : runTool(call, ctx);
+            if (!denied && !verdict.suppress && ctx.snapshot !is null)
                 snapshotOf(ctx).markDirty(call.name);
             view.toolResult(call.name, elapsed.peek, result);
             messages ~= toolChatMessage(call.name, result, call.id);
         }
         injectImages(messages, imageStashOf(ctx));
         checkpointTurn(provider, ctx, messages);
-        if (interruptRequested) // the summarize call swallows its own abort
+        if (interruptRequested || extras.cancelled()) // the summarize call swallows its own abort
             throw new Exception("interrupted");
     }
     view.error("warning: max turns reached, agent stopped.");
+    if (extras.exhausted !is null)
+        *extras.exhausted = true;
     return "";
 }
 
@@ -1792,6 +1885,239 @@ private void runSideTurn(ref Provider provider, ref ChatMessage[] messages,
         else
             stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
     }
+}
+
+/++
+The live status line the reviewers share: one spinner retitled as each
+reviewer reports its turns and tools, then done or failed.
++/
+private final class ReviewerBoard
+{
+    private string[] names;
+    private string[string] status;
+    private size_t[string] turns;
+    private Spinner spinner;
+    private Mutex lock;
+
+    this(string[] names, Spinner spinner)
+    {
+        lock = new Mutex;
+        this.names = names;
+        this.spinner = spinner;
+        foreach (const name; names)
+            status[name] = "starting";
+    }
+
+    /// Fold one reviewer's progress into the shared line.
+    void update(const(string) name, const size_t turn, const(string) tool)
+    {
+        synchronized (lock)
+        {
+            if (turn)
+                turns[name] = turn;
+            auto text = format("%s/%s", turns[name], simplifyReviewerMaxTurns);
+            if (tool.length)
+                text ~= " " ~ tool;
+            status[name] = text;
+            repaint();
+        }
+    }
+
+    /// Mark one reviewer done or failed on the shared line.
+    void finish(const(string) name, const bool failed)
+    {
+        synchronized (lock)
+        {
+            status[name] = failed ? "failed" : "done";
+            repaint();
+        }
+    }
+
+    /// One reviewer's turn count, read once the threads have joined.
+    size_t turnsOf(const(string) name)
+    {
+        synchronized (lock)
+            return turns[name];
+    }
+
+    private void repaint()
+    {
+        string line;
+        foreach (const name; names)
+            line ~= (line.length ? " \u00b7 " : "") ~ name ~ " " ~ status[name];
+        spinner.setLabel(format("Reviewing (%s)", line));
+    }
+}
+
+/++
+One reviewer: its own messages, schemas cut to the read-only tools, a
+context with fresh scaffolding and no session state, and a quiet view
+that feeds the board instead of the terminal. Its report comes back as
+`answer`, or as `failure` when the loop threw.
++/
+private final class ReviewerJob
+{
+    string name; /// the lens this reviewer works under
+    string brief; /// that lens's brief, for its prompt
+    string focus; /// the scope the user asked for, already stripped
+    Provider provider; /// a copy: the cache stays off the threads
+    JSONValue schemas; /// the read-only cut of the session's tools
+    ToolContext ctx; /// fresh scaffolding, no conversation state
+    size_t contextBudget; /// the session's byte budget for one request
+    ReviewerBoard board; /// where its progress is reported
+    shared(bool)* cancel; /// raised when the batch is cut short
+    string answer; /// the report, when the loop returned
+    string failure; /// the error, when the loop threw
+    bool hitCap; /// the turn cap ended the run
+    size_t turns; /// turns the loop ran, from the board
+    long seconds; /// wall time, rounded to whole seconds
+
+    /// Run the reviewer loop and keep whatever it came back with.
+    void run()
+    {
+        const started = MonoTime.currTime;
+        try
+        {
+            SimplifyLens lens;
+            lens.name = name;
+            lens.brief = brief;
+            ChatMessage[] messages = [
+                systemChatMessage(simplifyReviewerSystem),
+                userChatMessage(simplifyReviewerPrompt(lens, focus)),
+            ];
+            TurnView view;
+            view.progress = File("/dev/null", "w");
+            view.quiet = true;
+            view.onEvent = (size_t turn, const(string) tool) =>
+                board.update(name, turn, tool);
+            answer = runTurns(provider, messages, schemas, ctx,
+                simplifyReviewerMaxTurns, contextBudget, view,
+                LoopExtras(cancel, &hitCap));
+            turns = board.turnsOf(name);
+            board.finish(name, false);
+        }
+        catch (Exception e)
+        {
+            failure = e.msg;
+            board.finish(name, true);
+        }
+        seconds = cast(long)((MonoTime.currTime - started).total!"msecs"
+            / 1000.0 + 0.5);
+    }
+}
+
+/++
+The request the reviewers send: the session's schemas cut to the
+read-only tools, so no mutating call ever appears in their context.
++/
+private JSONValue filterSimplifySchemas(JSONValue schemas)
+{
+    if (schemas.type != JSONType.array)
+        return schemas;
+    JSONValue[] kept;
+    foreach (entry; schemas.array)
+        if (simplifyReviewerTools.canFind(entry["function"]["name"].str))
+            kept ~= entry;
+    JSONValue filtered;
+    filtered = kept;
+    return filtered;
+}
+
+/++
+/simplify's first half: three read-only reviewers run in parallel over
+their own copies of the session's state, their prose reports come back,
+and the task the main agent then runs is built from them. Returns null
+with `interrupted` set when Ctrl-C cut the batch short.
++/
+private string prepareSimplify(const(string) cmdArg, ref Provider provider,
+    JSONValue schemas, ToolContext ctx, const size_t contextBudget,
+    TurnView view, out bool interrupted)
+{
+    interrupted = false;
+    string focus = cmdArg.strip();
+    view.line("simplify: running three read-only reviewers in parallel");
+    string[] names;
+    foreach (lens; simplifyLenses)
+        names ~= lens.name;
+    auto spinner = new Spinner;
+    auto board = new ReviewerBoard(names, spinner);
+    ReviewerJob[] jobs;
+    shared(bool) cancel;
+    foreach (lens; simplifyLenses)
+    {
+        auto job = new ReviewerJob;
+        job.name = lens.name;
+        job.brief = lens.brief;
+        job.focus = focus;
+        job.provider = provider;
+        job.provider.cache = null; // one cache handle is not for threads
+        job.schemas = filterSimplifySchemas(schemas);
+        // The reviewer sees the session's roots and caps, fresh
+        // scaffolding, and none of the conversation's state.
+        job.ctx = ctx;
+        job.ctx.allowedTools = simplifyReviewerTools;
+        job.ctx.mcp = null;
+        job.ctx.skills = null;
+        job.ctx.tracker = new FileAccessTracker;
+        job.ctx.thinking = new ThinkingState;
+        job.ctx.todo = new TodoState;
+        job.ctx.snapshot = null;
+        job.ctx.images = null;
+        job.ctx.summaries = null;
+        job.ctx.messagesBox = null;
+        job.ctx.extraWriteRoots = null;
+        job.contextBudget = contextBudget;
+        job.board = board;
+        job.cancel = addressOfFlag(cancel);
+        jobs ~= job;
+    }
+    spinner.start("Reviewing (simplify: reviewers inspecting the workspace)");
+    scope (exit) spinner.stop();
+    Thread[] threads;
+    foreach (job; jobs)
+    {
+        auto thread = new Thread(&job.run);
+        thread.start();
+        threads ~= thread;
+    }
+    // Ctrl-C reaches the batch through the shared flag: this thread
+    // notices its own interrupt, raises the flag, and the reviewers
+    // stop at their next turn boundary.
+    while (!interruptRequested && threads.any!(t => t.isRunning))
+        Thread.sleep(msecs(50));
+    if (interruptRequested)
+        atomicStore(cancel, true);
+    foreach (thread; threads)
+        thread.join();
+    spinner.stop();
+    if (interruptRequested)
+    {
+        interrupted = true;
+        stderr.writeln(warningBlock(simplifyAbortText, colorFor(stderr)));
+        return null;
+    }
+    string[] reports;
+    foreach (job; jobs)
+    {
+        if (job.failure.length)
+        {
+            reports ~= format("The %s reviewer was unavailable: %s",
+                job.name, job.failure);
+            stderr.writeln(warningBlock(
+                format("simplify: %s reviewer failed: %s",
+                    job.name, job.failure), colorFor(stderr)));
+            continue;
+        }
+        auto report = trimSimplifyReport(job.answer);
+        if (job.hitCap)
+            report ~= "\n[reviewer reached its turn limit]";
+        reports ~= report;
+        view.line(format("simplify: %s reviewer finished after %s turns in %ss "
+                ~ "(%s chars of advice)",
+                job.name, job.turns, job.seconds, report.length));
+    }
+    view.line("simplify: reviewer reports collected; main agent is applying findings");
+    return simplifyMainPrompt(focus, simplifyReportsText(reports));
 }
 
 /++
@@ -1923,6 +2249,16 @@ reads it.
 private ChatMessage[]* boxAddressOf(ref ChatMessage[] m) @trusted
 {
     return cast(ChatMessage[]*) &m;
+}
+
+/++
+Address of the batch's cancel flag for the reviewer jobs. Same
+confined cast as `boxAddressOf`: the jobs are joined before this frame
+dies, so the pointer is read only while it is valid.
++/
+private shared(bool)* addressOfFlag(ref shared bool flag) @trusted
+{
+    return cast(shared(bool)*) &flag;
 }
 
 /++
