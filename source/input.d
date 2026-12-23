@@ -3,7 +3,10 @@ module mbaete.input;
 
 import std.algorithm : canFind, endsWith, sort, startsWith;
 import std.array : join, replicate;
-import std.string : indexOf, splitLines, strip, toLower;
+import std.format : format;
+import std.string : fromStringz, indexOf, splitLines, strip, toLower;
+
+import core.sys.posix.sys.utsname : uname, utsname;
 
 /// What one line of input turned out to be.
 struct ParsedInput
@@ -68,6 +71,21 @@ enum btwNeedsTty = "error: /btw is only available in the interactive REPL.";
 /// What /btw says when it is asked nothing.
 enum btwUsage = "usage: /btw <question>";
 
+/// The command that scans the project and writes AGENTS.md.
+enum initCommand = "/init";
+
+/// What /init says when one of its passes is cut short.
+enum initAbortText = "interrupted, /init aborted.";
+
+/// What /init says when the retry pass is the one cut short.
+enum initRetryAbortText = "interrupted, /init retry aborted.";
+
+/// The transcript row the retry pass leaves behind.
+enum initRetryLabel = "/init pass 4 (retry)";
+
+/// The character count AGENTS.md aims for: a preference, never a cap.
+enum agentsMdTarget = 3000;
+
 /++
 The prompt /learn runs its turn on (reference: LEARN_PROMPT): the model
 goes back over the session and files what is worth keeping, in the
@@ -84,12 +102,162 @@ enum learnPrompt = "Review this session for concrete mistakes, confusions, or su
     ~ "reference them from MEMORY.md. If there is nothing worth noting, say so.";
 
 /++
+The platform line the scan prompt opens with: the OS name as uname
+reports it, with the one name a reader expects spelled out, then the
+machine and the release. The call fills a local that does not outlive
+it, so the read is @trusted; a `uname` that fails leaves the fallback
+rather than the run.
++/
+string platformLabel() @trusted
+{
+    utsname info;
+    if (uname(&info) != 0)
+        return "unknown";
+    string name = info.sysname.ptr.fromStringz.idup;
+    if (name == "Darwin")
+        name = "macOS";
+    return format("%s (%s, %s)", name, info.machine.ptr.fromStringz.idup,
+        info.release.ptr.fromStringz.idup);
+}
+
+/++
+The first /init pass: the two things to read out of the project, and
+the platform rules that decide which documented commands belong in the
+file.
++/
+string initPrompt()
+{
+    return "Scan this project for two things:\n\n"
+        ~ "Current platform: " ~ platformLabel()
+        ~ ". Only extract workflow commands that work "
+        ~ "on this platform. When documentation provides instructions for "
+        ~ "multiple operating systems, pick the ones matching this OS. "
+        ~ "On macOS, ignore Linux-only commands and vice versa. "
+        ~ "On Windows, ignore Unix shell commands (unless the project "
+        ~ "explicitly targets MSYS2, Cygwin, or WSL); prefer native "
+        ~ "build-system targets and Windows-native commands when docs are "
+        ~ "split by OS. If a build system (Makefile, CMakeLists.txt, autotools) "
+        ~ "handles platform differences internally, prefer those over raw "
+        ~ "platform-specific shell commands from docs.\n"
+        ~ "\nA) WORKFLOW \u2014 read build/CI files and extract exact, "
+        ~ "copy-pasteable commands for:\n"
+        ~ "- Install dependencies\n"
+        ~ "- Build (if applicable)\n"
+        ~ "- Run all tests\n"
+        ~ "- Run a single test file\n"
+        ~ "- Run a single test case\n"
+        ~ "- Lint\n"
+        ~ "- Format\n"
+        ~ "- Type-check (if applicable)\n"
+        ~ "- The canonical local validation sequence (the after-every-edit "
+        ~ "command)\n"
+        ~ "- Debug setup (launch configs, env vars, flags \u2014 if discoverable)\n"
+        ~ "\nFiles to probe: Makefile, justfile, package.json (scripts section), "
+        ~ "pyproject.toml ([tool.*] sections), tox.ini, .github/workflows/*.yml, "
+        ~ "Taskfile.yml, Cargo.toml, CMakeLists.txt, build.zig, configure.ac, "
+        ~ "configure, autogen.sh.\n"
+        ~ "\nAfter-every-edit precedence:\n"
+        ~ "1. A Makefile/justfile/package.json target that represents the full "
+        ~ "local validation pass (e.g. make all, npm run validate, just check). "
+        ~ "Accept whatever steps the target includes \u2014 do not second-guess.\n"
+        ~ "2. If no single target exists, chain all discoverable validation "
+        ~ "steps (lint, format-check, type-check, test) with &&.\n"
+        ~ "3. CI config is informational context but does NOT define the "
+        ~ "after-every-edit command \u2014 CI often runs a subset or superset of "
+        ~ "local validation. Prefer local build-system targets over CI steps.\n"
+        ~ "\nB) CONVENTIONS \u2014 cross-cutting patterns applied consistently "
+        ~ "across the codebase that an AI agent wouldn't know without reading "
+        ~ "the source. Look at: naming schemes, file/directory structure, "
+        ~ "error handling, return value formats, test organisation, API design. "
+        ~ "Read source files, tests, docs, and config. Use think to separate "
+        ~ "genuine project-wide patterns (appear in many independent places) "
+        ~ "from one-off choices.\n"
+        ~ "\nC) COMMIT & PR STYLE \u2014 run `git log --oneline -20` to see recent "
+        ~ "commit subjects. Note the tense (imperative? past?), typical length, "
+        ~ "whether prefixes or scopes are used, and give 2-3 real examples. Also "
+        ~ "check for a PR template (.github/PULL_REQUEST_TEMPLATE.md or "
+        ~ "similar). Summarise the project's commit and pull-request "
+        ~ "conventions so an agent can match them.";
+}
+
+/// The second /init pass: what to cut from the findings, and what never goes.
+enum initEnrichPrompt = "Review your findings. Never cut workflow commands "
+    ~ "(build, test, lint, format, type-check, debug, after-every-edit). These "
+    ~ "are always actionable. Never cut commit & PR style findings \u2014 they "
+    ~ "are always actionable.\n"
+    ~ "\nFor conventions, drop anything that: (1) only appears in one file or "
+    ~ "module, (2) is standard practice any competent agent already knows, or "
+    ~ "(3) would not cause an agent to produce incorrect code or miss a "
+    ~ "required step. Keep only conventions that cross module boundaries and "
+    ~ "would surprise a capable agent new to this project. Check tests, docs, "
+    ~ "and config for anything missed.";
+
+/++
+The third /init pass: the structure the file must take. The character
+count is what it aims for; the rules under it decide what may be cut to
+reach it, which is nothing the file needs.
++/
+string initWritePrompt()
+{
+    return "Write findings to AGENTS.md. Use exactly this structure:\n"
+        ~ "\n## Workflow\n"
+        ~ "\n- install: `<command>`\n"
+        ~ "- build: `<command>` (omit line if N/A)\n"
+        ~ "- test all: `<command>`\n"
+        ~ "- test file: `<command with placeholder>`\n"
+        ~ "- test case: `<command with placeholder>`\n"
+        ~ "- lint: `<command>`\n"
+        ~ "- format: `<command>`\n"
+        ~ "- typecheck: `<command>` (omit line if N/A)\n"
+        ~ "- after every edit: `<command or sequence>`\n"
+        ~ "- debug: `<notes>` (omit line if nothing discoverable)\n"
+        ~ "\n## Conventions\n"
+        ~ "\n- <terse convention bullets, 2 sentences max each>\n"
+        ~ "\n## Commit & Pull Request Guidelines\n"
+        ~ "\nOne short paragraph on commit style derived from git log: tense, "
+        ~ "length, scope conventions, with 2-3 real example subjects in "
+        ~ "backticks.\n"
+        ~ "\nOne short paragraph on pull request expectations: what the "
+        ~ "description should cover, whether to link issues, include "
+        ~ "examples, etc.\n"
+        ~ "\nRules:\n"
+        ~ format("- Aim for about %s characters. This is a preference, not a "
+            ~ "limit. Keep every exact command, every requirement and every "
+            ~ "exception. Shorten the explanation around them instead. Never "
+            ~ "drop a rule to reach the target.\n", agentsMdTarget)
+        ~ "- ## Workflow must be the first section.\n"
+        ~ "- Every command must be exact and copy-pasteable. No descriptions "
+        ~ "of what commands do.\n"
+        ~ "- The file is injected into every future agent context, so write "
+        ~ "it tight.";
+}
+
+/++
+What /init asks when the file it wrote does not hold: the same
+structure again, with the reason the check gave quoted back.
++/
+string initRetryPrompt(const(string) reason)
+{
+    return "The previous write failed validation: " ~ reason ~ ". "
+        ~ "Rewrite AGENTS.md with ## Workflow as the first section, followed "
+        ~ "by ## Conventions, then ## Commit & Pull Request Guidelines. "
+        ~ "Follow the exact structure from the previous instructions.";
+}
+
+/// The transcript row one /init pass leaves behind, numbered from one.
+string initPassLabel(const size_t pass)
+{
+    return format("/init pass %s", pass);
+}
+
+/++
 Every command the prompt answers itself, the ones that reach the model
 riding the turn path: /learn on the fixed prompt named above, /btw on
 its argument with the conversation left alone, and /continue on the
-history as it stands. This registry is the only source for both dispatch
-and /help, so a command cannot be run without being listed, or listed
-without being run.
+history as it stands. /init is here too, over the fixed prompts that
+write AGENTS.md; it runs them as passes of its own rather than one turn.
+This registry is the only source for both dispatch and /help, so a
+command cannot be run without being listed, or listed without being run.
 +/
 enum CommandInfo[string] inputCommands = [
     "!!": CommandInfo("Run a shell command and print output (no LLM)", "<command>",
@@ -109,6 +277,8 @@ enum CommandInfo[string] inputCommands = [
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
     "/help": CommandInfo("Show this help message"),
+    "/init": CommandInfo(
+        "Scan project for build/test/lint workflow and conventions, write AGENTS.md"),
     learnCommand: CommandInfo("Review session for mistakes and persist to memory"),
     "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
         "[name|-]", "model",
@@ -403,6 +573,52 @@ version (unittest)
         assert(learnPrompt.canFind(".mbaete/memory/MEMORY.md"));
         assert(learnPrompt.canFind("transient workspace state"));
         assert(isCommandScript(learnCommand));
+    }
+
+    @("/init scans the project and is listed like any command")
+    unittest
+    {
+        const info = inputCommands[initCommand];
+        assert(info.desc == "Scan project for build/test/lint workflow "
+            ~ "and conventions, write AGENTS.md");
+        assert(!info.replOnly); // a one-shot script may run it
+        assert(!info.arg.length); // the project is the argument
+        assert(commandHelp().canFind(initCommand));
+
+        // The scan names the three things it reads out and the platform
+        // it reads them for.
+        const prompt = initPrompt();
+        assert(prompt.startsWith("Scan this project for two things:"));
+        assert(prompt.canFind("Current platform: " ~ platformLabel()));
+        assert(prompt.canFind("A) WORKFLOW"));
+        assert(prompt.canFind("B) CONVENTIONS"));
+        assert(prompt.canFind("C) COMMIT & PR STYLE"));
+        assert(prompt.canFind("Use think"));
+
+        // The write pass fixes the structure the check enforces, and the
+        // count it aims for is the one the rules quote.
+        const written = initWritePrompt();
+        assert(written.canFind("## Workflow must be the first section."));
+        assert(written.canFind(format("about %s characters", agentsMdTarget)));
+        assert(written.canFind("## Commit & Pull Request Guidelines"));
+        assert(initEnrichPrompt.canFind("Never cut workflow commands"));
+
+        // The retry quotes the reason back and asks for the same shape.
+        const retry = initRetryPrompt("missing ## Conventions section");
+        assert(retry.canFind("failed validation: missing ## Conventions section"));
+        assert(retry.canFind("## Workflow as the first section"));
+        assert(initAbortText.endsWith("/init aborted."));
+        assert(initRetryAbortText.endsWith("/init retry aborted."));
+        assert(initPassLabel(2) == "/init pass 2");
+        assert(initRetryLabel == "/init pass 4 (retry)");
+    }
+
+    @("the platform label carries the OS, machine and release uname reports")
+    unittest
+    {
+        const label = platformLabel();
+        assert(label != "unknown", "uname failed: " ~ label);
+        assert(label.canFind("(") && label.canFind(", "), label);
     }
 
     @("/btw and /continue are the prompt's own commands")

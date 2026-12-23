@@ -38,8 +38,11 @@ import mbaete.config : Config, LlmSnapshot, Profile, effectiveLlm,
 import mbaete.secrets : SecretShield;
 import mbaete.input : CommandOutcome, ParsedInput, btwAbortText, btwCommand,
     btwNeedsTty, btwUsage, commandHelp, compactDropFlag, continueCommand,
-    continueHistoryLabel, isCommandScript, learnCommand, learnPrompt,
-    parseInputLine, replOnlyCommand, replOnlyText, unknownCommandText;
+    continueHistoryLabel, initAbortText, initCommand, initEnrichPrompt,
+    initPassLabel, initPrompt, initRetryAbortText, initRetryLabel,
+    initRetryPrompt, initWritePrompt, isCommandScript, learnCommand,
+    learnPrompt, parseInputLine, replOnlyCommand, replOnlyText,
+    unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
 import mbaete.memory : loadMemory;
@@ -54,9 +57,9 @@ import mbaete.skills_cli : runSkillsCli, skillsCliCommand;
 import mbaete.summaries : SummaryState, summarizeSystemPrompt;
 import mbaete.thinking : ThinkingState;
 import mbaete.todo : TodoState;
-import mbaete.session : appendHistory, buildSystemPrompt, clearContinue,
-    InstructionLoadError, loadContinue, loadInstructions, rememberConvention,
-    rememberCommand, writeContinue;
+import mbaete.session : agentsFileName, appendHistory, buildSystemPrompt,
+    clearContinue, InstructionLoadError, loadContinue, loadInstructions,
+    rememberConvention, rememberCommand, validateAgentsMd, writeContinue;
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
     imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
@@ -686,6 +689,96 @@ private string clearConversation(ref ChatMessage[] messages, ToolContext ctx)
 }
 
 /++
+The /init passes: the conversation goes first, then the scan, the trim
+and the write as three turns on fixed prompts, a structure check on what
+the write left, one retry when it fails, and finally the instructions
+the new file brings into the live prompt. Every pass that answers is
+rowed in the transcript under its own label; what comes back is the last
+answer, which is all the caller shows.
++/
+private string runInitPasses(const(string) arg, ref Provider provider,
+    ref ChatMessage[] messages, JSONValue schemas, ref ToolContext ctx,
+    const uint maxTurns, TurnView view, ref size_t contextBudget,
+    string delegate() reloadPrompt)
+{
+    if (arg.strip.length)
+        stderr.writeln(warningBlock(
+            format("/init takes no arguments, ignoring '%s'", arg.strip),
+            colorFor(stderr)));
+    // /init is a fresh scan of the project, so the conversation goes
+    // first: what the passes ask for is not what the session was doing.
+    view.line(hintLine(clearConversation(messages, ctx), view.color));
+
+    string last; /// the last pass that answered
+    bool stopped; /// a pass was cut short: the rest does not run
+
+    /// One pass: its prompt joins the history, the loop runs it, and an
+    /// answer is rowed under the label the pass came in with.
+    string pass(const(string) prompt, const(string) label,
+        const(string) abortText)
+    {
+        messages ~= userChatMessage(prompt);
+        string answer;
+        try
+            answer = runTurns(provider, messages, schemas, ctx, maxTurns,
+                contextBudget, view);
+        catch (Exception e)
+        {
+            if (interruptRequested)
+            {
+                interruptRequested = false;
+                stderr.writeln(warningBlock(abortText, colorFor(stderr)));
+                writeContinue(ctx.baseDir, messages);
+            }
+            else
+                stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
+            stopped = true;
+            return "";
+        }
+        if (answer.length)
+            appendHistory(ctx.baseDir, prompt, answer, label);
+        return answer;
+    }
+
+    const prompts = [initPrompt(), initEnrichPrompt, initWritePrompt()];
+    foreach (i, prompt; prompts)
+    {
+        const answer = pass(prompt, initPassLabel(i + 1), initAbortText);
+        if (stopped)
+            return last;
+        if (!answer.length)
+        {
+            writeContinue(ctx.baseDir, messages); // the cap ended the pass
+            break;
+        }
+        last = answer;
+    }
+
+    const agentsPath = buildPath(ctx.baseDir, agentsFileName);
+    string reason = validateAgentsMd(agentsPath);
+    if (reason.length)
+    {
+        const answer = pass(initRetryPrompt(reason), initRetryLabel,
+            initRetryAbortText);
+        if (stopped)
+            return last;
+        if (answer.length)
+            last = answer;
+        reason = validateAgentsMd(agentsPath);
+        if (reason.length)
+            stderr.writeln(warningBlock(
+                format("AGENTS.md still invalid after retry: %s", reason),
+                colorFor(stderr)));
+    }
+    const why = reloadPrompt();
+    if (why.length)
+        stderr.writeln(warningBlock(format(
+            "AGENTS.md written, but not active in this session: %s.", why),
+            colorFor(stderr)));
+    return last;
+}
+
+/++
 /compact: the history itself shrinks, which no request does, since a fit
 only ever changes the view it sends. The recap call runs on a by-value
 provider copy like every other short summary, and the checkpoints lose
@@ -1057,13 +1150,40 @@ int main(string[] args)
         memoryBlock = loadMemory(ctx.baseDir, opts.memoryFull || cfg.memoryFull, task);
     // A continue file from a previous run loads once and is deleted, so
     // its state rides in the system prompt for this session only.
-    auto systemText = buildSystemPrompt(loadContinue(ctx.baseDir), ctx.mode,
-        instructions, formatSkillCatalog(skills), memoryEnabled, memoryBlock);
+    const resume = loadContinue(ctx.baseDir);
+    const skillCatalog = formatSkillCatalog(skills);
+    auto systemText = buildSystemPrompt(resume, ctx.mode, instructions,
+        skillCatalog, memoryEnabled, memoryBlock);
     ChatMessage[] messages = [systemChatMessage(systemText)];
     // Snapshot keeps its checkpoint state outside the history; the box lets
     // a restore splice this array in place through dispatch.
     ctx.snapshot = new SnapshotState;
     ctx.messagesBox = boxAddressOf(messages);
+    /++
+    Put the instruction files as they now stand into the live system
+    prompt, so a file /init just wrote reaches this session. Returns why
+    it could not, empty when the prompt carries them; every other outcome
+    leaves the prompt exactly as it was.
+    +/
+    string reloadInstructions()
+    {
+        if (opts.noInstructions || cfg.noInstructions)
+            return "instruction loading is off for this session";
+        if (!messages.length || messages[0].role != "system")
+            return "this session has no system prompt";
+        try
+        {
+            const set = loadInstructions(ctx.baseDir, cfg.configDir, getcwd());
+            foreach (msg; set.skipped)
+                stderr.writeln("instruction file not loaded: ", stripControls(msg));
+            instructions = set.text;
+        }
+        catch (InstructionLoadError e)
+            return "some instruction files could not be read: " ~ e.msg;
+        messages[0] = systemChatMessage(buildSystemPrompt(resume, ctx.mode,
+                instructions, skillCatalog, memoryEnabled, memoryBlock));
+        return "";
+    }
 
     if (task !is null)
     {
@@ -1071,7 +1191,7 @@ int main(string[] args)
         const script = isCommandScript(task);
         if (script && (opts.oneshotCommands || cfg.oneshotCommands))
             return runInputScript(task, provider, messages, schemas, ctx, opts,
-                contextBudget, view, profiles);
+                contextBudget, view, profiles, &reloadInstructions);
         // Piped input comes from somewhere else, so a script stays a
         // prompt unless the flag says otherwise.
         if (script)
@@ -1262,6 +1382,22 @@ int main(string[] args)
             question = learnPrompt;
             label = learnCommand;
         }
+        else if (parsed.isCommand && parsed.cmd == initCommand)
+        {
+            // /init clears the conversation and runs its passes here
+            // rather than as one turn; the last pass answers for all of
+            // them, which is all that is shown.
+            if (!echoedOnStdout)
+                stdout.writeln(promptEcho(typed, colorFor(stdout)));
+            interruptRequested = false; // an interrupt spent last turn is not owed
+            ctrlCArmed = false; // a submitted line disarms Ctrl-C
+            const answer = runInitPasses(parsed.cmdArg, provider, messages,
+                schemas, ctx, opts.maxTurns, view, contextBudget,
+                &reloadInstructions);
+            if (answer.length)
+                stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
+            continue;
+        }
         else if (parsed.isCommand && parsed.cmd == btwCommand)
         {
             // /btw answers off to the side: its fork carries the question
@@ -1365,7 +1501,7 @@ before an answer, else 0.
 private int runInputScript(const(string) text, ref Provider provider,
     ref ChatMessage[] messages, JSONValue schemas, ref ToolContext ctx,
     ref CliOptions opts, ref size_t contextBudget, ref TurnView view,
-    ref ProfileState profiles)
+    ref ProfileState profiles, string delegate() reloadPrompt)
 {
     string lastText; /// the last step that produced output
     bool lastError; /// whether that step failed
@@ -1412,6 +1548,22 @@ private int runInputScript(const(string) text, ref Provider provider,
             // echo, only what the turn answers.
             question = learnPrompt;
             label = learnCommand;
+        }
+        else if (parsed.isCommand && parsed.cmd == initCommand)
+        {
+            // The passes run here too, with the same stderr progress and
+            // the same rule: only the last answer reaches the pipe, and a
+            // run that answered nothing ends the script.
+            const answer = runInitPasses(parsed.cmdArg, provider, messages,
+                schemas, ctx, opts.maxTurns, view, contextBudget, reloadPrompt);
+            if (!answer.length)
+            {
+                exhausted = true;
+                break;
+            }
+            lastText = answer;
+            lastError = false;
+            continue;
         }
         else if (parsed.isCommand)
         {

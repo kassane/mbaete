@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- `/init` (`source/input.d`, `source/session.d`, `source/app.d`): scan
+  the project and write AGENTS.md. The conversation goes first, then
+  three passes over fixed prompts -- the scan (a platform line read off
+  `uname`, then workflow commands, conventions and commit & PR style),
+  a trim that keeps every workflow command and commit rule while cutting
+  conventions that only appear once, and the write with the exact
+  `## Workflow` / `## Conventions` / `## Commit & Pull Request
+  Guidelines` structure. `validateAgentsMd` checks what the write left
+  and quotes its reason into one retry pass, every pass that answers is
+  rowed in the transcript as `/init pass N`, and the instruction files
+  are then re-read into the live system prompt so the new file reaches
+  this session -- with the reason it could not when it does not. A
+  one-shot script runs it the same way and keeps only the last answer.
+
 ## 0.4.2 (2026-12-22)
 
 Added:

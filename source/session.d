@@ -10,7 +10,7 @@ import std.path : buildPath, dirName, relativePath;
 import std.process : environment;
 import std.regex : regex, replace;
 import std.stdio : File, stderr;
-import std.string : indexOf, replace, strip, toLower;
+import std.string : indexOf, replace, splitLines, strip, toLower;
 import std.utf : UTFException, validate;
 
 import mir.algebraic : optionalMatch;
@@ -514,6 +514,52 @@ RememberResult rememberConvention(const(string) baseDir, const(string) text)
     const ownLine = end > 0 && content[end - 1] != '\n' ? "\n" : "";
     write(path, content[0 .. end] ~ ownLine ~ bullet ~ content[end .. $]);
     return RememberResult("Added to AGENTS.md: " ~ fact, false);
+}
+
+/// The section a validated AGENTS.md must open with.
+private enum workflowHeading = "## Workflow";
+
+/++
+Why AGENTS.md cannot be used as it stands, or an empty string when its
+structure holds: the file is there, `workflowHeading` opens it, and
+`conventionsHeading` appears somewhere. The reasons are the ones the
+/init retry prompt quotes back.
++/
+string validateAgentsMd(const(string) path)
+{
+    string content;
+    try
+        content = readText(path);
+    catch (Exception)
+        return "AGENTS.md was not created"; // absent, or none we can read
+    bool hasWorkflow, hasConventions;
+    string firstHeading;
+    foreach (const line; content.splitLines)
+    {
+        // A section heading starts the line: blanks in front of it are
+        // not one, and `## ` on its own is not either.
+        if (line.length <= "## ".length || !line.startsWith("## "))
+            continue;
+        if (!firstHeading.length)
+            firstHeading = line;
+        if (isSectionHeading(line, workflowHeading))
+            hasWorkflow = true;
+        else if (isSectionHeading(line, conventionsHeading))
+            hasConventions = true;
+    }
+    if (!hasWorkflow)
+        return "missing ## Workflow section";
+    if (!hasConventions)
+        return "missing ## Conventions section";
+    if (firstHeading.length && !isSectionHeading(firstHeading, workflowHeading))
+        return "## Workflow is not the first section";
+    return "";
+}
+
+/// A `## ` line that reads exactly `heading`, give or take its trailing blanks.
+private bool isSectionHeading(const(string) line, const(string) heading)
+{
+    return line.startsWith(heading) && line[heading.length .. $].strip.length == 0;
 }
 
 /++
@@ -1087,6 +1133,34 @@ version (unittest)
         assert(said.message == "usage: /remember <fact>");
     }
 
+    @("AGENTS.md is checked for the structure /init writes")
+    unittest
+    {
+        auto tmp = scratchDir();
+        scope (exit)
+            removeScratch(tmp);
+        const path = buildPath(tmp, agentsFileName);
+        // Nothing there yet: the write never happened.
+        assert(validateAgentsMd(path) == "AGENTS.md was not created");
+        write(path, "no headings at all\n");
+        assert(validateAgentsMd(path) == "missing ## Workflow section");
+        write(path, "## Conventions\n\n- fact\n\n## Workflow\n\n- build: dub\n");
+        assert(validateAgentsMd(path) == "## Workflow is not the first section");
+        write(path, "## Workflow\n\n- build: dub\n");
+        assert(validateAgentsMd(path) == "missing ## Conventions section");
+        // The shape /init writes, and the same shape with the sections
+        // swapped, which is the one the check refuses.
+        write(path, "## Workflow\n\n- build: dub\n\n## Conventions\n\n- be terse\n");
+        assert(validateAgentsMd(path).length == 0);
+        write(path, "## Conventions\n\n- be terse\n\n## Workflow\n\n- build: dub\n");
+        assert(validateAgentsMd(path) == "## Workflow is not the first section");
+        // Trailing blanks on the heading line are still the heading, and
+        // a deeper heading is not one.
+        write(path, "## Workflow  \n\n## Conventions\n");
+        assert(validateAgentsMd(path).length == 0);
+        write(path, "### Workflow\n\n## Conventions\n");
+        assert(validateAgentsMd(path) == "missing ## Workflow section");
+    }
 
     @("the resume block rides last, after the date")
     unittest
