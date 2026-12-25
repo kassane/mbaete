@@ -158,6 +158,40 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - command tools (`run_command`/`run_shell_command`/`run_python`) -> `source/command.d`: normalize rules (argv passes, a JSON-stringified argv string parses back, a plain string runs under the shell in full mode or splits into argv when it has no shell metacharacters, otherwise the Wrong/Right refusal), whitelist/unrestricted PATH resolution (`resolveCommands` refuses a workspace-local executable), hand-rolled fork/setsid/execv child with a CLOEXEC exec-error pipe, poll-deadline capture with escape strip -> CR collapse -> control strip, 1MB retained cap spilling through `mcp.saveLargeOutput`, background slot cap 8 with lazy `WNOHANG` reap, timeout tree-kill `kill(-pid, SIGKILL)`; `--commands all|none|<list>` in `cli.d` (`ask` -> CliError), availability gates + mode-conditional schemas + aliases in `tools.d`, storm window in `loopguard.d`; deviations: no net_jail, command policy/approval or cancellation, no venv PATH stripping, no `tool_meta` exit-code trace, run_python gated on unrestricted only (the reference also wants a python interpreter and a >=100k context), no cursor-emulation terminal (the capture truncates on raw retained bytes instead); `/copy` rides the same file: `copyToClipboard` tries pbcopy, then wl-copy, then xclip through a piped child with a 5s deadline and tree-kill on timeout
 - Deferred tools: trash fcntl locks (single-threaded REPL for now)
 
+## Working rules
+
+Before modifying code, read the sections above plus README.md,
+CHANGELOG.md and the git history of the files involved, and preserve any
+user modifications already in the tree.
+
+- Prefer the smallest correct change: no unrelated refactoring, no
+  speculative abstractions, no dependency a stdlib or hand-rolled
+  solution already covers. Trace callers before changing an interface
+  and preserve existing behavior.
+- Every behavioral change needs a justification and a check that runs:
+  never weaken a test, suppress an unexpected failure or match errors
+  generically to skip one. Report which checks actually ran, and
+  distinguish environmental limits from implementation defects.
+- Treat external input as untrusted: validate paths and redirects,
+  never build a shell command by concatenating untrusted text (the
+  command tools parse argv for that reason), and never swallow an
+  error that changes what the user sees.
+- Update CHANGELOG.md and README.md when public behavior, the CLI
+  surface or build requirements change; never document behavior that
+  is not implemented and verified.
+- Git: never force-push, never reset or stage unrelated files (runtime
+  residue such as `.swival/` stays untracked), commit only a complete
+  slice with its gates green (`dub build`, `dub test`, `dub lint`,
+  `dub build -b release-nobounds`); the human pushes.
+- Attribution: identify yourself honestly, never impersonate a
+  maintainer; no AI `Signed-off-by` and no `Co-Authored-By` - AI
+  involvement goes in an `Assisted-by: <agent>:<model>` trailer when
+  attribution is wanted. The human owns the change and reviews every
+  line of it.
+- Review requests: classify findings `BLOCKING` / `HIGH` / `MEDIUM` /
+  `LOW` / `INFO` with file references and evidence, and state which
+  checks were executed.
+
 ## Conventions
 - No upstream references in code (names, paths, comments): runtime dir `.mbaete/`, project config `mbaete.toml`.
 - No magic strings or numbers: named constants for env vars (`MBAETE_ENCRYPT_KEY` when secrets land), tool names, cache paths.
