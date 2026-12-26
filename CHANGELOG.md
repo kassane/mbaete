@@ -56,6 +56,12 @@ Added:
   second within 2s exits), SIGTERM after the iteration in flight, a
   second SIGTERM with exit status 143.
 
+Fixed:
+
+- An interrupted request forgets the socket it shut: curl closes that
+  fd on the way out and the kernel hands the number to whatever opens
+  next, so holding it let a later Ctrl-C shut an unrelated descriptor.
+
 ## 0.4.2 (2026-12-22)
 
 Added:

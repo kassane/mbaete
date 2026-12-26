@@ -38,13 +38,18 @@ Close the read side of the socket the current request waits on, so a
 Ctrl-C reaches a model that has not answered yet: curl's wait wakes with
 POLLHUP, perform returns an error, and the caller turns that into an
 interrupted turn. A handler that only sets a flag would leave the
-request stalled, because curl retries its interrupted reads.
+request stalled, because curl retries its interrupted reads. The fd
+leaves the record with the shutdown: curl closes it on the way out and
+the number can already name something else by the next interrupt.
 +/
 void abortInFlightRequest()
 {
     requestAbandoned = true;
     if (requestSocket >= 0)
+    {
         cast(void) shutdown(requestSocket, shutRead);
+        requestSocket = -1;
+    }
 }
 
 /// Env var that names the API key.
@@ -835,9 +840,11 @@ version (unittest)
             pair[1].close();
         }
         abortInFlightRequest();
+        assert(requestSocket == -1); // the shutdown spent the fd
         char[8] buf;
         assert(pair[0].receive(buf) == 0); // EOF: read side shut
-        abortInFlightRequest(); // idle: nothing to shut
+        abortInFlightRequest(); // idle: nothing shut, nothing recorded
+        assert(requestSocket == -1);
         requestAbandoned = false; // this test exercised shutdown, not the retry flag
     }
 
