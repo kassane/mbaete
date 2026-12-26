@@ -27,6 +27,7 @@ import mbaete.command : defaultTimeout, maxTimeout, runCommandCall,
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.fetch : fetchTool;
+import mbaete.loops : LoopRegistry;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.memory : memoryRelPath;
 import mbaete.outline : maxOutlineFiles, outlineTool;
@@ -143,6 +144,8 @@ struct ToolContext
     SummaryState summaries;
     /// Box around the session's message array: a restore splices it in place.
     ChatMessage[]* messagesBox;
+    /// Background loops /loop registers; fired between REPL commands.
+    LoopRegistry loops;
     /// Command mode: anything runs when true, only the names in
     /// `resolvedCommands` when false, and nothing at all when that is empty.
     bool commandsUnrestricted;

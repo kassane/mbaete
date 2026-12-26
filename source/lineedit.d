@@ -86,6 +86,7 @@ enum ReadEnd
     submitted, /// Enter: `text` holds the line
     eof, /// Ctrl-D on an empty line, or the terminal went away
     interrupted, /// Ctrl-C: `text` holds whatever was half-typed
+    timedOut, /// the read deadline passed with the line still empty
 }
 
 /// One completed read.
@@ -135,6 +136,7 @@ private enum Key
     tab, /// Tab: what the line could become
     eof, /// ^D: delete forward, or end the read when the line is empty
     signalled, /// a signal interrupted the wait
+    timedOut, /// the read deadline passed with nothing typed
 }
 
 /// One decoded keypress.
@@ -625,6 +627,10 @@ struct LineReader
     /// driver sets it; null leaves Tab with nothing to do.
     Completion[]delegate(const(char)[] before) completer;
 
+    /// How long `read` waits for the next key before it ends with
+    /// `ReadEnd.timedOut`; -1 (the default) waits forever.
+    int readTimeoutMs = -1;
+
     /// Load the history file and remember where to write it back.
     this(const(string) historyFile)
     {
@@ -755,6 +761,14 @@ struct LineReader
                     buf.insert(got.text);
                     refresh();
                 }
+                break;
+
+            case Key.timedOut:
+                // The deadline passed with the line still empty: the
+                // caller fires what is due and asks again. Half-typed
+                // text keeps waiting, so a pause mid-word never fires.
+                if (buf.empty)
+                    return conclude(ReadEnd.timedOut, null);
                 break;
 
             default:
@@ -1068,12 +1082,12 @@ struct LineReader
         }
         else
         {
-            final switch (wait(-1))
+            final switch (wait(readTimeoutMs))
             {
             case Ready.ready:
                 break;
             case Ready.expired:
-                break;
+                return Press(Key.timedOut);
             case Ready.signalled:
                 return Press(Key.signalled);
             case Ready.failed:

@@ -87,6 +87,8 @@ enum initRetryLabel = "/init pass 4 (retry)";
 
 /// The command that runs three read-only reviewers, then simplifies.
 enum simplifyCommand = "/simplify";
+/// The `/loop` command: a plain prompt on a recurring interval.
+enum loopCommand = "/loop";
 
 /// What /simplify says when the reviewers are cut short.
 enum simplifyAbortText = "interrupted, simplify aborted.";
@@ -431,6 +433,10 @@ enum CommandInfo[string] inputCommands = [
     "/init": CommandInfo(
         "Scan project for build/test/lint workflow and conventions, write AGENTS.md"),
     learnCommand: CommandInfo("Review session for mistakes and persist to memory"),
+    loopCommand: CommandInfo(
+        "Run a plain prompt on a recurring interval (no slash bodies)",
+        "[interval] <prompt>"),
+    "/loops": CommandInfo("List active background loops (REPL only)", "", "", null, true),
     "/model": CommandInfo("Switch model within the current provider (no arg = pick, - = revert)",
         "[name|-]", "model",
         [CommandOption("--fav [ID]", "Toggle favorite for the current or given model")]),
@@ -447,6 +453,8 @@ enum CommandInfo[string] inputCommands = [
         "Run four reviewers, then simplify and validate the code", "[focus]"),
     "/status": CommandInfo("Show session stats (model, context, tools, mode)"),
     "/tools": CommandInfo("List all available tools"),
+    "/unloop": CommandInfo("Cancel a background loop by id, or 'all'",
+        "<id|all>", "", null, true),
     "/unsave": CommandInfo("Cancel active checkpoint"),
 ];
 

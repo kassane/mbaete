@@ -32,6 +32,30 @@ Added:
   a reviewer that throws comes back as unavailable advice instead of
   failing the command.
 
+- `/loop`, `/loops`, `/unloop` (`source/loops.d`, `source/input.d`,
+  `source/app.d`, `source/lineedit.d`, `source/tools.d`): recurring
+  prompts on a cadence. `/loop <interval> <prompt>` takes `5s`..`24h`
+  in the compact form (`1h30m`) or the plain one (`every hour`,
+  `half an hour`, `5 minutes and 30 seconds`), a prompt with no
+  interval falling back to 10m, and a slash or bang body is refused
+  with the wording the command documents. A registration fires its
+  first iteration at once, an interval under 60s warns it will fire
+  often, and the table holds four loops at most. The registry sits on
+  the session (`LoopRegistry` on `ToolContext`) and fires between
+  commands while the prompt waits: the idle read carries a deadline
+  (`readTimeoutMs`, a 250ms floor) and every due iteration runs on the
+  main thread in registration order on its own fork -- fresh
+  scratchpad, checklist, file guard and checkpoints over a copy of the
+  history, with no history row and no continue file behind it. A
+  failure warns on the third in a row and cancels on the sixth, a
+  success prints the answer and clears the streak; `/loops` prints the
+  table, `/unloop <id|all>` drops entries, and `/clear` cancels them
+  all with the count. In a one-shot script `/loop` runs the cadence
+  itself -- answers to stdout, progress to stderr, `[loop iter N]`
+  per iteration -- and stops cleanly: Ctrl-C between iterations (a
+  second within 2s exits), SIGTERM after the iteration in flight, a
+  second SIGTERM with exit status 143.
+
 ## 0.4.2 (2026-12-22)
 
 Added:

@@ -10,8 +10,9 @@ import std.process : environment;
 import std.stdio;
 
 import core.stdc.errno : EINTR, errno;
+import core.stdc.stdlib : exit;
 import core.sys.posix.fcntl : F_GETFL, F_SETFL, O_NONBLOCK, fcntl;
-import core.sys.posix.signal : SIGINT, sigaction, sigaction_t;
+import core.sys.posix.signal : SIGINT, SIGTERM, sigaction, sigaction_t;
 import core.sys.posix.termios : TCIFLUSH, tcflush;
 import core.sys.posix.unistd : STDIN_FILENO, read;
 import core.atomic : atomicLoad, atomicStore;
@@ -22,6 +23,7 @@ import std.file : getcwd, isDir;
 import std.path : buildPath;
 import std.string : indexOf, splitLines, strip, toLower;
 import std.net.curl : HTTPStatusException;
+import std.datetime : Clock, DayOfWeek;
 import std.datetime.stopwatch : AutoStart, StopWatch;
 import openai;
 import mbaete.cache : openCache;
@@ -45,13 +47,17 @@ import mbaete.input : CommandOutcome, ParsedInput, SimplifyLens, btwAbortText, b
     continueHistoryLabel, initAbortText, initCommand, initEnrichPrompt,
     initPassLabel, initPrompt, initRetryAbortText, initRetryLabel,
     initRetryPrompt, initWritePrompt, isCommandScript, learnCommand,
-    learnPrompt, parseInputLine, replOnlyCommand, replOnlyText,
+    learnPrompt, loopCommand, parseInputLine, replOnlyCommand, replOnlyText,
     simplifyAbortText, simplifyCommand, simplifyLenses, simplifyMainPrompt,
     simplifyReportsText, simplifyReviewerMaxTurns, simplifyReviewerPrompt,
     simplifyReviewerSystem, simplifyReviewerTools, trimSimplifyReport,
     unknownCommandText;
 import mbaete.lineedit : LineReader, ReadEnd, inputHistoryPath;
 import mbaete.loopguard : LoopGuard, isMutatingTool;
+import mbaete.loops : LoopPlan, LoopRegistration, doubleTapWindowMs,
+    formatLoopDuration, loopErrorText, loopFastIntervalSeconds,
+    loopHourSeconds, loopPromptPreview, loopSlashBodyError, loopTag,
+    maxActiveLoops, parseLoopArgs;
 import mbaete.memory : loadMemory;
 import mbaete.mcp : McpClient, cleanupStaleOutputs, normalizeRoots, workspaceRoots;
 import mbaete.modelprefs : completionPool, favoriteToggleText, loadPrefs,
@@ -93,6 +99,21 @@ extern (C) private void interruptHandler(int)
 {
     interruptRequested = true;
     abortInFlightRequest();
+}
+
+/// Set by the SIGTERM handler below: the iteration in flight finishes,
+/// then the loop stops. It stays set until the next one-shot loop
+/// starts, so the second signal sees it.
+private bool termRequested;
+
+/// One-shot `/loop` installs this: the first SIGTERM asks the loop to
+/// stop after the iteration, the second one leaves at once with the
+/// status one-shot shutdown promises.
+extern (C) private void loopTermHandler(int)
+{
+    if (termRequested)
+        exit(143);
+    termRequested = true;
 }
 
 /++ Input the driver queued while no one was reading — typed during a
@@ -265,6 +286,31 @@ private CommandOutcome runCommand(const ParsedInput parsed,
 
     case "/tools":
         return CommandOutcome(toolsText(schemas));
+
+    case "/loops":
+        return CommandOutcome(ctx.loops.tableText());
+
+    case "/unloop":
+    {
+        const arg = parsed.cmdArg.strip;
+        if (!arg.length)
+            return CommandOutcome("usage: /unloop <id|all>", true);
+        if (arg == "all")
+        {
+            const gone = ctx.loops.clear();
+            return CommandOutcome(format("cancelled %s loop%s", gone,
+                    gone == 1 ? "" : "s"));
+        }
+        size_t id;
+        try
+            id = to!size_t(arg);
+        catch (ConvException)
+            return CommandOutcome(format(
+                    "error: /unloop expected an id or 'all', got '%s'", arg), true);
+        if (ctx.loops.remove(id))
+            return CommandOutcome(format("cancelled loop %s", id));
+        return CommandOutcome(format("error: no loop with id %s", id), true);
+    }
 
     case rememberCommand:
     {
@@ -669,10 +715,10 @@ private string modelNotFoundText(const string asked, const(string)[] ids)
 /++
 /clear and /new: keep the system prompt and drop everything after it,
 forget the scratchpad, the checklist, the checkpoints and the file
-guard, and take the resume file away so the next start cannot bring the
-old conversation back.
+guard, cancel the registered loops, and take the resume file away so
+the next start cannot bring the old conversation back.
 +/
-private string clearConversation(ref ChatMessage[] messages, ToolContext ctx)
+private string clearConversation(ref ChatMessage[] messages, ref ToolContext ctx)
 {
     size_t kept;
     while (kept < messages.length && messages[kept].role == "system")
@@ -692,6 +738,10 @@ private string clearConversation(ref ChatMessage[] messages, ToolContext ctx)
     if (ctx.tracker !is null)
         ctx.tracker.reset();
     clearContinue(ctx.baseDir);
+    const cancelled = ctx.loops.clear();
+    if (cancelled)
+        stdout.writeln(hintLine(format("[loops] cancelled %s", cancelled),
+            colorFor(stdout)));
     return format("context cleared (%s messages removed)", dropped);
 }
 
@@ -839,6 +889,8 @@ private string statusText(const Provider provider, const ChatMessage[] messages,
     ];
     if (ctx.summaries !is null && ctx.summaries.entries.length)
         lines ~= format("checkpoints: %s", ctx.summaries.entries.length);
+    if (ctx.loops.length)
+        lines ~= format("loops: %s active", ctx.loops.length);
     return lines.join("\n");
 }
 
@@ -1274,6 +1326,7 @@ int main(string[] args)
                 line = null; // Ctrl-D while busy: the session ends
             else if (interactive)
             {
+                reader.readTimeoutMs = ctx.loops.nextFireDelayMs();
                 const got = reader.read(prompt(colorFor(chrome)), chrome);
                 ended = got.end;
                 line = got.text;
@@ -1298,6 +1351,17 @@ int main(string[] args)
             // and the prompt asks again. Only Ctrl-D ends the session.
             interruptRequested = false;
             chrome.writeln(interruptedLine(colorFor(chrome)));
+            continue;
+        }
+        if (ended == ReadEnd.timedOut)
+        {
+            // The idle prompt's deadline passed: what is due fires here,
+            // between commands, and the prompt asks again.
+            if (fireDueLoops(provider, messages, schemas, ctx, opts.maxTurns,
+                    contextBudget, view))
+            {
+                // An iteration was cut short: the interrupt already spoke.
+            }
             continue;
         }
         if (ended == ReadEnd.interrupted)
@@ -1465,6 +1529,65 @@ int main(string[] args)
             label = continueHistoryLabel;
             skipMessage = true;
         }
+        else if (parsed.isCommand && parsed.cmd == loopCommand)
+        {
+            // The loop registers here and its first iteration runs on a
+            // fork, the way a side question does: the answer prints in
+            // place and the session keeps neither.
+            LoopPlan plan;
+            string failure;
+            if (!parseLoopArgs(parsed.cmdArg, plan, failure))
+            {
+                stderr.writeln(errorBlock(failure, colorFor(stderr)));
+                continue;
+            }
+            const body = parseInputLine(plan.prompt);
+            if (!body.raw.length)
+            {
+                stderr.writeln(errorBlock(
+                    "error: /loop prompt parsed as empty", colorFor(stderr)));
+                continue;
+            }
+            if (body.isCommand || body.isCustom)
+            {
+                stderr.writeln(errorBlock(loopSlashBodyError, colorFor(stderr)));
+                continue;
+            }
+            if (!interactive)
+            {
+                // The non-tty reader waits on a line with no deadline,
+                // so a registered loop would never be fired again.
+                stderr.writeln(errorBlock(
+                    "error: /loop needs an interactive session; it fires between prompts",
+                    colorFor(stderr)));
+                continue;
+            }
+            LoopRegistration reg;
+            if (!ctx.loops.register(plan.seconds, plan.prompt, reg))
+            {
+                stderr.writeln(errorBlock(format(
+                    "error: already %s active loops, /unloop one first",
+                    maxActiveLoops), colorFor(stderr)));
+                continue;
+            }
+            stdout.writeln(hintLine(format(
+                "[loop %s registered] interval=%s prompt='%s'", reg.id,
+                formatLoopDuration(plan.seconds),
+                loopPromptPreview(plan.prompt)), colorFor(stdout)));
+            if (plan.seconds < loopFastIntervalSeconds)
+                stderr.writeln(warningBlock(format(
+                    "[loop %s] interval is below %ss, will fire ~%s times per hour",
+                    reg.id, loopFastIntervalSeconds,
+                    loopHourSeconds / plan.seconds), colorFor(stderr)));
+            interruptRequested = false; // the line submitted starts clean
+            ctrlCArmed = false;
+            if (fireLoopIteration(reg, provider, messages, schemas, ctx,
+                    opts.maxTurns, contextBudget, view))
+            {
+                // The first iteration was cut short: Ctrl-C already spoke.
+            }
+            continue;
+        }
         else if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
@@ -1626,6 +1749,15 @@ private int runInputScript(const(string) text, ref Provider provider,
             }
             lastText = answer;
             lastError = false;
+            continue;
+        }
+        else if (parsed.isCommand && parsed.cmd == loopCommand)
+        {
+            // A script runs the cadence until it is interrupted: each
+            // iteration prints as it goes and the step leaves the
+            // script's last answer alone.
+            runLoopScript(provider, messages, schemas, ctx, opts, view,
+                contextBudget, parsed.cmdArg);
             continue;
         }
         else if (parsed.isCommand)
@@ -1885,6 +2017,273 @@ private void runSideTurn(ref Provider provider, ref ChatMessage[] messages,
         else
             stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
     }
+}
+
+/++
+One iteration of a loop's prompt: the history is copied, the copy runs
+on fresh scratchpad, checklist, file guard and checkpoints, and what
+comes back is the answer, the failure or the interrupt - the caller
+prints it. `ctx` arrives by value, so none of the fresh state reaches
+the session.
++/
+private struct IterationResult
+{
+    string answer; /// what the model answered, empty when it failed
+    string error; /// the failure's reason, empty when it answered
+    bool interrupted; /// Ctrl-C cut the iteration short
+    bool exhausted; /// the turn cap ended it before an answer
+}
+
+private IterationResult runLoopIteration(ref Provider provider,
+    ref ChatMessage[] messages, const(string) question, JSONValue schemas,
+    ToolContext ctx, const uint maxTurns, const size_t contextBudget,
+    TurnView view)
+{
+    auto side = messages.dup;
+    side ~= userChatMessage(question);
+    ctx.thinking = new ThinkingState;
+    ctx.todo = new TodoState;
+    if (ctx.tracker !is null)
+        ctx.tracker = new FileAccessTracker;
+    if (ctx.snapshot !is null)
+        ctx.snapshot = new SnapshotState;
+    ctx.images = new ImageStash;
+    // The rolling summaries stay: a loop's compaction state carries from
+    // one iteration to the next, and only a /btw fork drops it.
+    ctx.messagesBox = boxAddressOf(side);
+    IterationResult result;
+    auto exhausted = new bool;
+    try
+    {
+        result.answer = runTurns(provider, side, schemas, ctx, maxTurns,
+            contextBudget, view, LoopExtras(null, exhausted));
+    }
+    catch (Exception e)
+    {
+        if (interruptRequested)
+        {
+            interruptRequested = false;
+            result.interrupted = true;
+        }
+        else
+            result.error = format("%s: %s", e.classinfo.name.split('.')[$-1],
+                e.msg);
+    }
+    result.exhausted = *exhausted;
+    return result;
+}
+
+private immutable string[7] weekDays = ["Sun", "Mon", "Tue", "Wed", "Thu",
+    "Fri", "Sat"];
+
+/// The clock a loop line stamps its header with: `Wed 12:34:56`.
+private string timeLabel()
+{
+    const now = Clock.currTime;
+    return format("%s %02d:%02d:%02d", weekDays[cast(size_t) now.dayOfWeek],
+        now.hour, now.minute, now.second);
+}
+
+/// How finely a loop's wait is cut so an interrupt lands promptly.
+private enum long sleepSliceMs = 100;
+
+/++
+Sleep out an interval in slices so a signal landing during it ends the
+wait at once: Ctrl-C stops the loop, SIGTERM stops it after the
+iteration that is already running. False when either came.
++/
+private bool sleepInterruptible(const uint seconds)
+{
+    long left = cast(long) seconds * 1000;
+    while (left > 0)
+    {
+        if (interruptRequested || termRequested)
+        {
+            interruptRequested = false;
+            return false;
+        }
+        const slice = left > sleepSliceMs ? sleepSliceMs : left;
+        Thread.sleep(msecs(slice));
+        left -= slice;
+    }
+    return !(interruptRequested || termRequested);
+}
+
+/++
+Run one registered loop iteration: the header line, the fork, and the
+policy around what came back - a failure warns at three and cancels at
+six, a success prints the answer. True when Ctrl-C cut it short, which
+ends the batch.
++/
+private bool fireLoopIteration(const LoopRegistration reg,
+    ref Provider provider, ref ChatMessage[] messages, JSONValue schemas,
+    ref ToolContext ctx, const uint maxTurns, const size_t contextBudget,
+    TurnView view)
+{
+    const tag = loopTag(reg.id);
+    stdout.writeln(hintLine(format("[loop %s %s] %s", reg.id, timeLabel(),
+        reg.prompt), colorFor(stdout)));
+    const got = runLoopIteration(provider, messages, reg.prompt, schemas, ctx,
+        maxTurns, contextBudget, view);
+    ctx.loops.markFired(reg.id);
+    if (got.interrupted)
+    {
+        stderr.writeln(warningBlock(tag ~ " interrupted", colorFor(stderr)));
+        stdout.writeln(hintLine(format("%s done. next fire >= %s.", tag,
+            formatLoopDuration(reg.intervalSeconds)), colorFor(stdout)));
+        return true;
+    }
+    interruptRequested = false; // an interrupt spent this iteration, never the next one
+    bool cancelled;
+    if (got.error.length)
+    {
+        const reason = loopErrorText(got.error);
+        stderr.writeln(warningBlock(format("%s error: %s", tag, reason),
+            colorFor(stderr)));
+        string warning;
+        cancelled = ctx.loops.applyFailure(reg.id, reason, warning);
+        if (warning.length)
+            stderr.writeln(warningBlock(warning, colorFor(stderr)));
+    }
+    else
+    {
+        if (got.answer.length)
+            stdout.writeln(answerBlock(got.answer, colorFor(stdout), stdout));
+        else
+            stdout.writeln(hintLine(tag ~ " no output", colorFor(stdout)));
+        if (got.exhausted)
+            stderr.writeln(warningBlock(tag ~ " max turns reached",
+                colorFor(stderr)));
+        ctx.loops.applySuccess(reg.id);
+    }
+    if (!cancelled)
+        stdout.writeln(hintLine(format("%s done. next fire >= %s.", tag,
+            formatLoopDuration(reg.intervalSeconds)), colorFor(stdout)));
+    return false;
+}
+
+/++
+Run every loop whose interval has elapsed, in registration order. A
+batch stops the moment an iteration is cut short by Ctrl-C. True when
+that happened.
++/
+private bool fireDueLoops(ref Provider provider, ref ChatMessage[] messages,
+    JSONValue schemas, ref ToolContext ctx, const uint maxTurns,
+    const size_t contextBudget, TurnView view)
+{
+    foreach (const reg; ctx.loops.due())
+    {
+        if (!ctx.loops.exists(reg.id))
+            continue; // an earlier iteration in the batch cancelled it
+        if (fireLoopIteration(reg, provider, messages, schemas, ctx, maxTurns,
+                contextBudget, view))
+            return true;
+    }
+    return false;
+}
+
+/++
+One-shot `/loop`: the cadence runs until Ctrl-C, each iteration
+printing its progress to stderr and its answer to stdout as it goes.
+A second interrupt inside the window ends the loop; one during the
+wait between iterations ends it outright.
++/
+private void runLoopScript(ref Provider provider, ref ChatMessage[] messages,
+    JSONValue schemas, ToolContext ctx, ref CliOptions opts, TurnView view,
+    const size_t contextBudget, const(string) cmdArg)
+{
+    LoopPlan plan;
+    string failure;
+    if (!parseLoopArgs(cmdArg, plan, failure))
+    {
+        stderr.writeln(errorBlock(failure, colorFor(stderr)));
+        return;
+    }
+    const body = parseInputLine(plan.prompt);
+    if (!body.raw.length)
+    {
+        stderr.writeln(errorBlock("error: /loop prompt parsed as empty",
+            colorFor(stderr)));
+        return;
+    }
+    if (body.isCommand || body.isCustom)
+    {
+        stderr.writeln(errorBlock(loopSlashBodyError, colorFor(stderr)));
+        return;
+    }
+    interruptRequested = false;
+    termRequested = false;
+    // Ctrl-C and SIGTERM stop the loop rather than killing the run: the
+    // interrupt handler wakes the wait, the term handler lets the
+    // iteration in flight finish, and a second SIGTERM leaves at once.
+    // The prior dispositions go back when the loop ends.
+    sigaction_t intAct;
+    intAct.sa_handler = &interruptHandler;
+    auto priorInt = new sigaction_t;
+    sigaction(SIGINT, &intAct, priorInt);
+    sigaction_t termAct;
+    termAct.sa_handler = &loopTermHandler;
+    auto priorTerm = new sigaction_t;
+    sigaction(SIGTERM, &termAct, priorTerm);
+    scope (exit)
+    {
+        sigaction(SIGINT, priorInt, null);
+        sigaction(SIGTERM, priorTerm, null);
+    }
+    const preview = loopPromptPreview(plan.prompt);
+    stderr.writeln(hintLine(format("[loop start] interval=%s prompt='%s'",
+        formatLoopDuration(plan.seconds), preview), colorFor(stderr)));
+    bool hadInterrupt;
+    MonoTime lastInterrupt;
+    size_t iteration;
+    while (true)
+    {
+        ++iteration;
+        stderr.writeln(hintLine(format("[loop iter %s - %s] running: %s",
+            iteration, timeLabel(), preview), colorFor(stderr)));
+        const got = runLoopIteration(provider, messages, plan.prompt, schemas,
+            ctx, opts.maxTurns, contextBudget, view);
+        if (got.interrupted)
+        {
+            const now = MonoTime.currTime;
+            if (hadInterrupt
+                && (now - lastInterrupt).total!"msecs" < doubleTapWindowMs)
+            {
+                stderr.writeln(warningBlock(
+                    "[loop] double-tap interrupt, exiting.", colorFor(stderr)));
+                break;
+            }
+            hadInterrupt = true;
+            lastInterrupt = now;
+            stderr.writeln(warningBlock(format(
+                    "[loop iter %s] interrupted; press Ctrl-C again within %ss to exit the loop.",
+                    iteration, doubleTapWindowMs / 1000),
+                colorFor(stderr)));
+            if (!sleepInterruptible(plan.seconds))
+                break;
+            continue;
+        }
+        if (got.error.length)
+            stderr.writeln(warningBlock(format("[loop iter %s] error: %s",
+                iteration, loopErrorText(got.error)), colorFor(stderr)));
+        else
+        {
+            if (got.answer.length)
+            {
+                stdout.writeln(isTerminal(stdout)
+                    ? stripControls(got.answer) : got.answer);
+                stdout.writeln();
+            }
+            if (got.exhausted)
+                stderr.writeln(warningBlock(format(
+                        "[loop iter %s] max turns reached.", iteration),
+                    colorFor(stderr)));
+        }
+        if (!sleepInterruptible(plan.seconds))
+            break;
+    }
+    stderr.writeln(hintLine(format("loop stopped after %s iteration%s",
+        iteration, iteration == 1 ? "" : "s"), colorFor(stderr)));
 }
 
 /++

@@ -116,6 +116,22 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
   `ToolContext.allowedTools` + `toolDenied` (`source/tools.d`),
   `LoopExtras` cancel plumbing (`source/app.d`) and the `SecretShield`
   registry lock (`source/secrets.d`)
+- `loops.py` -> `source/loops.d` (the registry and the interval
+  grammar: `LoopRegistry` carried on `ToolContext`, `parseLoopArgs`
+  taking the compact `1h30m` or the plain `every hour` / `half an
+  hour` / `5 minutes and 30 seconds` inside `5s`..`24h` with a 10m
+  fallback, `formatLoopDuration`, `loopTag`/`loopPromptPreview`/
+  `loopErrorText`/`clipTo`, the warn-at-three/cancel-at-six policy in
+  `applyFailure`, and the `/loops` table; the command rows live in
+  `source/input.d`, the firing in `source/app.d`:
+  `runLoopIteration` forks fresh per-iteration state over a copy of
+  the history and reports the turn cap through `LoopExtras`,
+  `fireLoopIteration`/`fireDueLoops` run what is due between commands
+  behind `LineReader.readTimeoutMs` (`ReadEnd.timedOut` in
+  `source/lineedit.d`), the register path refuses a non-tty session
+  whose line read has no deadline, and `runLoopScript` runs the
+  one-shot cadence answers-to-stdout with SIGINT and SIGTERM handlers
+  installed and restored around it)
 - custom `!name` commands (`_repl_run_custom_command` / `discover_custom_commands` in `agent.py`) -> `source/customcmd.d` (`runCustomCommand`, `discoverCommands`): the name past the bang is checked against `[a-zA-Z0-9_-]+` before the global commands directory opens, then four tiers pick the file (exact name then stem, executable then text), a tie in the first non-empty tier refused as an ambiguity and a match that is neither executable nor text reported as `command not executable`; a script runs `[path, base_dir] + [arg]` with the project root as its working directory, the model id in its environment when set and a 30s deadline it is SIGKILLed past, its stdout the next user message and its stderr relayed with the streams kept apart so a progress note never becomes the injected text, a text file inlined with `$1`/`$@` for the argument; what came back is fit to the context that is left (`fitReserveBytes` past `estimateBytes`, `not enough context headroom...` when none is) before `[!name] output:` / `[!name] inline: <path>` prints in place of the echo and the transcript rows the turn as `[!name] <raw>` through `appendHistory`'s label; discovery feeds Tab through `completer.d`, and the same runner drives `!name` in a one-shot script
 - `tokens.py` (tiktoken) -> `source/tokens.d` (real cl100k: the reference's
   pre-tokenizer pattern walked by hand, byte-pair merges in rank order
