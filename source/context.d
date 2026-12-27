@@ -56,12 +56,15 @@ private enum truncationNotice = "\n[%s bytes truncated: tool output pruned,"
     ~ " first %s bytes kept]";
 
 /++
-Synthetic user-turn prefixes that may leave with the droppable middle.
-Only the image stash turn exists here; goal and command-context
-injections join this list as their features land. The guard test in
-tools.d keeps it in step with the prefix that builds them.
+Synthetic user-turn prefixes that may leave with the droppable middle:
+the image stash turn and the five goal injections. context.d cannot
+import the modules that build them, so the guard test in tools.d keeps
+these spellings in step with theirs.
 +/
-static immutable droppableUserPrefixes = ["[image]"];
+static immutable droppableUserPrefixes = [
+    "[image]", "[goal state]", "[goal continuation]", "[goal budget limit]",
+    "[goal start]", "[goal final attempt]",
+];
 /// Characters of one message's content the recap excerpt reads before
 /// cutting it (reference: per-message content[:2000]).
 enum excerptMessageCap = 2000;
@@ -371,10 +374,14 @@ Returns null when there is no droppable middle (no middle at all, or all
 pinned), leaving the caller to its own shrink retry instead of splicing a
 recap that changes nothing. The history itself is never touched: the
 returned array is a view the caller sends once.
+
+`goalRecap` is the deterministic goal summary, spliced as its own user
+turn after the recap so an objective survives the middle that dropped the
+turns which carried it. Empty means no goal, so nothing is spliced.
 +/
 ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
     string delegate(const(string)) summarize = null,
-    const(string) summaryFallback = null)
+    const(string) summaryFallback = null, const(string) goalRecap = null)
 {
     auto turns = groupIntoTurns(messages);
 
@@ -418,6 +425,8 @@ ChatMessage[] dropMiddleTurns(ChatMessage[] messages,
     foreach (t; turns[0 .. leadingCount])
         view ~= t;
     view ~= recapMsg;
+    if (goalRecap.length)
+        view ~= userChatMessage(goalRecap);
     foreach (i, turn; middle)
         if (!dropFlag[i])
             view ~= turn;
@@ -436,13 +445,13 @@ in the reference's own words.
 +/
 string compactHistory(ref ChatMessage[] messages, const bool dropMiddle,
     string delegate(const(string)) summarize = null,
-    const(string) summaryFallback = null)
+    const(string) summaryFallback = null, const(string) goalRecap = null)
 {
     const before = estimateBytes(messages) / bytesPerToken;
     shrinkOldResults(messages);
     ChatMessage[] dropped;
     if (dropMiddle)
-        dropped = dropMiddleTurns(messages, summarize, summaryFallback);
+        dropped = dropMiddleTurns(messages, summarize, summaryFallback, goalRecap);
     if (dropped !is null)
         messages = dropped;
     const after = estimateBytes(messages) / bytesPerToken;

@@ -118,6 +118,10 @@ struct ChatReply
     string content;
     /// Tool calls requested alongside the text.
     ToolCall[] toolCalls;
+    /// Prompt tokens the provider reported, 0 when it reported none.
+    long promptTokens;
+    /// Prompt tokens served from the provider's cache.
+    long cachedTokens;
 }
 
 /++
@@ -694,6 +698,23 @@ private ChatReply parseReply(const(JSONValue) value)
     if (message.type != JSONType.object)
         return reply;
 
+    // Usage is advisory: a gateway that omits it leaves both counts at 0,
+    // which the caller reads as "not reported".
+    auto usage = optField(value, "usage");
+    if (usage !is null && usage.type == JSONType.object)
+    {
+        const prompt = optField(*usage, "prompt_tokens");
+        if (prompt !is null && prompt.type == JSONType.integer)
+            reply.promptTokens = prompt.integer;
+        const details = optField(*usage, "prompt_tokens_details");
+        if (details !is null && details.type == JSONType.object)
+        {
+            const cached = optField(*details, "cached_tokens");
+            if (cached !is null && cached.type == JSONType.integer)
+                reply.cachedTokens = cached.integer;
+        }
+    }
+
     auto content = optField(message, "content");
     if (content !is null && content.type == JSONType.string)
         reply.content = content.str;
@@ -800,6 +821,30 @@ version (unittest)
         assert(r2.toolCalls[0].name == "read_file");
         assert(r2.toolCalls[0].arguments == `{"file_path":"a.txt"}`);
         assert(r2.toolCalls[1].name == "grep");
+    }
+
+    @("parseReply reads usage, and absent usage stays zero")
+    unittest
+    {
+        auto withUsage = parseJSON(`{"choices":[{"message":{`
+                ~ `"role":"assistant","content":"ok"}}],`
+                ~ `"usage":{"prompt_tokens":1200,"completion_tokens":40,`
+                ~ `"prompt_tokens_details":{"cached_tokens":900}}}`);
+        const r = parseReply(withUsage);
+        assert(r.content == "ok");
+        assert(r.promptTokens == 1200);
+        assert(r.cachedTokens == 900);
+
+        const bare = parseReply(parseJSON(
+            `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`));
+        assert(bare.promptTokens == 0);
+        assert(bare.cachedTokens == 0);
+
+        const noDetails = parseReply(parseJSON(
+            `{"choices":[{"message":{"role":"assistant","content":"ok"}}],`
+            ~ `"usage":{"prompt_tokens":50}}`));
+        assert(noDetails.promptTokens == 50);
+        assert(noDetails.cachedTokens == 0);
     }
 
     @("a cache hit replays through the live parse path")

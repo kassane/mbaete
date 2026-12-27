@@ -56,6 +56,26 @@ Added:
   second within 2s exits), SIGTERM after the iteration in flight, a
   second SIGTERM with exit status 143.
 
+- `/goal` (`source/goal.d`, `source/input.d`, `source/tools.d`,
+  `source/context.d`, `source/provider.d`, `source/app.d`): an
+  objective the session keeps working on until it is done. Setting one
+  (`/goal <objective>`, `/goal replace <objective>`) raises the turn
+  cap from 200 to 500 for as long as it lasts, puts `complete_goal` on
+  the advertised tools and runs the start prompt as that turn's
+  question; `/goal` alone prints the record, `/goal pause` and
+  `/goal resume` move it, and `/goal clear` drops it along with the
+  tool and the raised cap. While one is live a reply with no tool call
+  earns a continuation prompt instead of ending the turn -- one nudge,
+  a second plain-text reply recording the blocker -- the turn a goal
+  gets last says so before it is spent, and a budget that runs out asks
+  for a wrap-up and then refuses every tool but the read-only ones and
+  `complete_goal`. Each request charges `prompt_tokens - cached_tokens`
+  with a byte estimate when the gateway reports no usage
+  (`usage_estimated`), and `/status` prints the record. An overflowed
+  request keeps a recap of what it is working toward when the middle
+  turns go, forks (`/btw`, a loop iteration) run with a fresh goal and
+  no goal tool, and `/extend` hands the cap back to the user.
+
 Fixed:
 
 - An interrupted request forgets the socket it shut: curl closes that

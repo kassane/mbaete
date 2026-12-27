@@ -43,6 +43,8 @@ struct CommandOutcome
     string text; /// printed when set
     bool isError; /// printed as a failure rather than as an answer
     bool stop; /// the session ends here
+    bool launch; /// a goal was set: the caller runs its start prompt as a turn
+    string historyLabel; /// transcript row the launched turn leaves
 }
 
 private enum CommandInfo exitInfo = CommandInfo("Exit the REPL");
@@ -60,6 +62,9 @@ enum btwCommand = "/btw";
 
 /// The command that runs the loop again over the history as it stands.
 enum continueCommand = "/continue";
+
+/// The command that sets, pauses, resumes or clears the session goal.
+enum goalCommand = "/goal";
 
 /// The transcript row /continue leaves: the answer to the last ask.
 enum continueHistoryLabel = "(continued)";
@@ -429,6 +434,9 @@ enum CommandInfo[string] inputCommands = [
     "/copy": CommandInfo("Copy last output to clipboard", "", "", null, true),
     "/exit": exitInfo,
     "/extend": CommandInfo("Double max turns, or set to N", "[N]"),
+    goalCommand: CommandInfo(
+        "Set, replace, pause, resume, or clear the session goal",
+        "[<objective>|replace <objective>|pause|resume|clear]"),
     "/help": CommandInfo("Show this help message"),
     "/init": CommandInfo(
         "Scan project for build/test/lint workflow and conventions, write AGENTS.md"),
@@ -799,6 +807,19 @@ version (unittest)
         assert(btwNeedsTty.startsWith("error: "));
         assert(btwAbortText.endsWith("conversation is unchanged."));
         assert(continueHistoryLabel == "(continued)");
+    }
+
+    @("/goal is listed for the REPL and for a one-shot script")
+    unittest
+    {
+        const info = inputCommands[goalCommand];
+        // pause, resume and clear have to run unattended: only starting
+        // a goal from a script is refused, by the handler and not here.
+        assert(!info.replOnly);
+        assert(info.arg == "[<objective>|replace <objective>|pause|resume|clear]");
+        assert(!replOnlyCommand(goalCommand));
+        assert(commandHelp().canFind(goalCommand));
+        assert(commandHelp().canFind("Set, replace, pause, resume, or clear"));
     }
 
     @("/simplify carries the lenses, the prompts and the report trim")

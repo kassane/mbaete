@@ -27,6 +27,8 @@ import mbaete.command : defaultTimeout, maxTimeout, runCommandCall,
 import mbaete.config : homeEnv, projectConfigFileName, runtimeDirName;
 import mbaete.edit : EditError, replaceContent, splitTextLines;
 import mbaete.fetch : fetchTool;
+import mbaete.goal : GoalState, budgetGateDecision, completeGoal,
+    completeGoalTool;
 import mbaete.loops : LoopRegistry;
 import mbaete.mcp : McpClient, mcpToolPrefix;
 import mbaete.memory : memoryRelPath;
@@ -142,6 +144,9 @@ struct ToolContext
     ImageStash images;
     /// Rolling summaries of old turns; only when proactive_summaries is on.
     SummaryState summaries;
+    /// The session's goal: what it is driving at and what it has spent.
+    /// Created with every session; isolated forks carry a fresh empty one.
+    GoalState goal;
     /// Box around the session's message array: a restore splices it in place.
     ChatMessage[]* messagesBox;
     /// Background loops /loop registers; fired between REPL commands.
@@ -234,6 +239,12 @@ ImageStash imageStashOf(const(ToolContext) ctx) @trusted
 SummaryState summariesOf(const(ToolContext) ctx) @trusted
 {
     return cast(SummaryState) ctx.summaries;
+}
+
+/// The goal state a context carries; same confinement as `snapshotOf`.
+GoalState goalOf(const(ToolContext) ctx) @trusted
+{
+    return cast(GoalState) ctx.goal;
 }
 
 /// Path escape or bad path argument; rendered as `error: <msg>` by callers.
@@ -2572,6 +2583,55 @@ tool joins only where it can run.
 +/
 enum string[] availableTools = baseTools ~ ["run_command", "run_python"];
 
+/// The name a schema advertises, or null when the entry is not shaped
+/// like one. Optional keys are read through pointer lookups: a direct
+/// index on a missing key throws.
+private string schemaName(const JSONValue tool)
+{
+    const fn = argOf(tool, "function");
+    if (fn is null)
+        return null;
+    const name = argOf(*fn, "name");
+    return name !is null && name.type == JSONType.string ? name.str : null;
+}
+
+/// The schema a goal in flight advertises alongside the session's tools.
+private JSONValue goalToolSchema()
+{
+    return functionTool(completeGoalTool,
+        "Mark the active goal complete. ONLY call this after running a "
+            ~ "completion audit that maps every explicit requirement in the "
+            ~ "objective to real evidence in the workspace (files, command "
+            ~ "output, test results). If you are blocked or need user input, "
+            ~ "do NOT call this — return final text explaining the blocker "
+            ~ "instead.",
+        params(null, []));
+}
+
+/++
+Put `complete_goal` on a live schema list, or take it off. The loop keeps
+one list for the whole session, so a launch adds the tool once and a
+teardown removes it when nothing is in flight.
++/
+void setGoalTool(ref JSONValue schemas, const bool enabled)
+{
+    if (enabled)
+    {
+        foreach (const tool; schemas.array)
+            if (schemaName(tool) == completeGoalTool)
+                return;
+        schemas.array ~= goalToolSchema();
+    }
+    else
+    {
+        JSONValue[] kept;
+        foreach (tool; schemas.array)
+            if (schemaName(tool) != completeGoalTool)
+                kept ~= tool;
+        schemas.array = kept;
+    }
+}
+
 /// Alternate names models still emit, mapped to an available tool. They
 /// produce a "did you mean" error rather than dispatching.
 private string aliasTarget(const(string) name)
@@ -2650,8 +2710,18 @@ string dispatch(const(string) name, const(JSONValue) args, const(ToolContext) ct
 private string dispatchCall(const(string) name, const(JSONValue) args,
     const(ToolContext) ctx, const(string) toolCallId)
 {
+    // Nothing can route around this gate: a goal out of its token budget
+    // runs only the wrap-up tools.
+    GoalState goal = goalOf(ctx);
+    if (goal !is null && goal.budgetExhausted)
+        if (auto err = budgetGateDecision(name, args))
+            return err;
+
     if (args.type != JSONType.object)
         return format("error: tool '%s' raised TypeError: arguments must be a JSON object", name);
+
+    if (name == completeGoalTool)
+        return completeGoal(args, goal);
 
     // MCP tools route by namespace before the built-in switch.
     if (startsWith(name, mcpToolPrefix))
@@ -3610,13 +3680,67 @@ version (unittest)
                 ToolContext(dir)) == "error: view_image tool is not available");
     }
 
-    @("the condensable image turn matches this module's synthetic prefix")
+    @("the condensable turns match this module's synthetic prefixes")
     unittest
     {
         import mbaete.context : droppableUserPrefixes;
+        import mbaete.goal : goalBudgetLimitPrefix, goalContinuationPrefix,
+            goalFinalAttemptPrefix, goalRecapPrefix, goalStartPrefix;
 
         // context.d cannot import this module (config sits between them),
-        // so the two spellings of the stash prefix are tied by this test.
+        // so the two spellings of every synthetic turn are tied here.
         assert(droppableUserPrefixes.canFind(imageSyntheticPrefix));
+        foreach (prefix; [goalRecapPrefix, goalContinuationPrefix,
+                goalBudgetLimitPrefix, goalStartPrefix, goalFinalAttemptPrefix])
+            assert(droppableUserPrefixes.canFind(prefix));
+    }
+
+    @("a budget-limited goal refuses mutating calls through dispatch")
+    unittest
+    {
+        import mbaete.goal : GoalState, GoalStatus, budgetLimitedReject;
+
+        auto dir = scratchDir();
+        scope(exit) rmdirRecurse(dir);
+        write(buildPath(dir, "notes.txt"), "plain text");
+
+        auto ctx = ToolContext(dir);
+        ctx.goal = new GoalState;
+        ctx.goal.create("spend it");
+        ctx.goal.current.tokenBudget = 10;
+        ctx.goal.turnStarted();
+        assert(ctx.goal.account(10, 0));
+        assert(ctx.goal.budgetExhausted);
+
+        assert(dispatch("write_file",
+            parseJSON(`{"file_path":"out.txt","content":"x"}`), ctx)
+            == budgetLimitedReject);
+        assert(dispatch("edit_file",
+            parseJSON(`{"file_path":"notes.txt","old_string":"a","new_string":"b"}`), ctx)
+            == budgetLimitedReject);
+        const readable = dispatch("read_file",
+            parseJSON(`{"file_path":"notes.txt"}`), ctx);
+        assert(readable.canFind("plain text"));
+        // The budget gate lets a read-only wrap-up tool through.
+        const listed = dispatch("todo", parseJSON(`{"action":"list"}`), ctx);
+        assert(!listed.startsWith("error: goal token budget"));
+
+        const done = parseJSON(dispatch("complete_goal", jobj(), ctx));
+        assert(done["goal"]["status"].str == GoalStatus.complete);
+        assert(done["completion_budget_report"].str.canFind("tokens in"));
+        // A context with no goal state says so instead of dispatching.
+        assert(dispatch("complete_goal", jobj(), ToolContext(dir))
+            == "error: goal tools are not available in this session");
+
+        JSONValue schemas = toolSchemas();
+        const before = schemas.array.length;
+        setGoalTool(schemas, true);
+        assert(schemas.array.length == before + 1);
+        setGoalTool(schemas, true);
+        assert(schemas.array.length == before + 1);
+        setGoalTool(schemas, false);
+        assert(schemas.array.length == before);
+        foreach (const tool; schemas.array)
+            assert(argOf(tool, "function").object["name"].str != completeGoalTool);
     }
 }

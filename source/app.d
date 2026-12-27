@@ -18,7 +18,7 @@ import core.sys.posix.unistd : STDIN_FILENO, read;
 import core.atomic : atomicLoad, atomicStore;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
-import core.time : MonoTime, msecs;
+import core.time : Duration, MonoTime, msecs;
 import std.file : getcwd, isDir;
 import std.path : buildPath;
 import std.string : indexOf, splitLines, strip, toLower;
@@ -35,8 +35,10 @@ import mbaete.spinner : Spinner;
 import mbaete.context : FittedRequest, budgetFor, bytesPerToken, compactHistory,
     dropMiddleTurns, estimateBytes, fitRequest, looksLikeContextOverflow;
 import mbaete.customcmd : runCustomCommand;
-import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, helpText,
-    parseCli, productName, taskFromInput, versionString;
+import mbaete.goal : GoalState, GoalStatus, completeGoalTool,
+    goalCompletedText, goalDefaultMaxTurns, handleGoal;
+import mbaete.cli : CliError, CliOptions, commandsAll, commandsNone, defaultMaxTurns,
+    helpText, parseCli, productName, taskFromInput, versionString;
 import mbaete.config : Config, LlmSnapshot, Profile, effectiveLlm,
     findProjectRoot, llmSnapshot, loadConfig, profileCliSource,
     profileListText, profileSwitchText, profileUnknownText, resolveProfile,
@@ -44,7 +46,7 @@ import mbaete.config : Config, LlmSnapshot, Profile, effectiveLlm,
 import mbaete.secrets : SecretShield;
 import mbaete.input : CommandOutcome, ParsedInput, SimplifyLens, btwAbortText, btwCommand,
     btwNeedsTty, btwUsage, commandHelp, compactDropFlag, continueCommand,
-    continueHistoryLabel, initAbortText, initCommand, initEnrichPrompt,
+    continueHistoryLabel, goalCommand, initAbortText, initCommand, initEnrichPrompt,
     initPassLabel, initPrompt, initRetryAbortText, initRetryLabel,
     initRetryPrompt, initWritePrompt, isCommandScript, learnCommand,
     learnPrompt, loopCommand, parseInputLine, replOnlyCommand, replOnlyText,
@@ -75,8 +77,8 @@ import mbaete.session : agentsFileName, appendHistory, buildSystemPrompt,
     rememberConvention, rememberCommand, validateAgentsMd, writeContinue;
 import mbaete.tracker : FileAccessTracker;
 import mbaete.tools : FilesMode, ImageStash, ToolContext, dispatch, expandTilde,
-    imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
-    shellGateError, snapshotOf, summariesOf,
+    goalOf, imageDefaultQuestion, imageStashOf, imageSyntheticPrefix, realPathOf,
+    setGoalTool, shellGateError, snapshotOf, summariesOf,
     toolDenied, toolSchemas;
 import mbaete.ui : TurnView, answerBlock, animateBanner, colorFor,
     colorPolicy, consoleWrites, errorBlock,
@@ -202,10 +204,10 @@ the turn cap, and `/profile` rewrites `view`, the budget and `profiles`
 under the turns that follow it.
 +/
 private CommandOutcome runCommand(const ParsedInput parsed,
-    ref Provider provider, ref ChatMessage[] messages, const JSONValue schemas,
+    ref Provider provider, ref ChatMessage[] messages, ref JSONValue schemas,
     ref ToolContext ctx, ref CliOptions opts, ref TurnView view,
     ref size_t contextBudget, ref ProfileState profiles,
-    ref RevertState revert)
+    ref RevertState revert, const bool oneshot)
 {
     if (parsed.cmd == "!!")
     {
@@ -255,7 +257,21 @@ private CommandOutcome runCommand(const ParsedInput parsed,
     }
 
     case "/extend":
-        return extendCommand(parsed.cmdArg, opts);
+        return extendCommand(parsed.cmdArg, opts, goalOf(ctx));
+
+    case goalCommand:
+    {
+        // Reading or moving the goal is all this does: the caller runs
+        // the turn when one was set, and takes the tools back off when
+        // nothing is in flight any more.
+        const outcome = handleGoal(parsed.cmdArg, goalOf(ctx), oneshot);
+        if (outcome.disableTools)
+            teardownGoal(schemas, opts, ctx);
+        CommandOutcome result = CommandOutcome(outcome.text, outcome.isError);
+        result.launch = outcome.launch;
+        result.historyLabel = outcome.historyLabel;
+        return result;
+    }
 
     case "/copy":
     {
@@ -278,7 +294,13 @@ private CommandOutcome runCommand(const ParsedInput parsed,
         return compactCommand(parsed.cmdArg, messages, provider, ctx);
 
     case "/clear", "/new":
-        return CommandOutcome(clearConversation(messages, ctx));
+    {
+        const msg = clearConversation(messages, ctx);
+        // The goal went with the conversation, so its tool and the turn
+        // cap it raised go too.
+        teardownGoal(schemas, opts, ctx);
+        return CommandOutcome(msg);
+    }
 
     case "/status":
         return CommandOutcome(statusText(provider, messages, schemas, opts,
@@ -368,7 +390,8 @@ private CommandOutcome addDirGrant(const(string) cmd, const(string) arg,
 parses unbounded ints; a value past long lands in the same refusal as
 any other malformed number.
 +/
-private CommandOutcome extendCommand(const(string) arg, ref CliOptions opts)
+private CommandOutcome extendCommand(const(string) arg, ref CliOptions opts,
+    GoalState goal)
 {
     const trimmed = arg.strip;
     if (!trimmed.length)
@@ -376,6 +399,10 @@ private CommandOutcome extendCommand(const(string) arg, ref CliOptions opts)
         const old = cast(long) opts.maxTurns;
         const doubled = old * 2;
         opts.maxTurns = cast(uint) doubled;
+        // The cap is the user's from here: a goal's saved one must not
+        // pull it back when the goal ends.
+        if (goal !is null)
+            goal.previousMaxTurns = 0;
         return CommandOutcome(format("max turns doubled: %s -> %s", old, doubled));
     }
     long n;
@@ -386,6 +413,8 @@ private CommandOutcome extendCommand(const(string) arg, ref CliOptions opts)
     if (n < 1)
         return CommandOutcome("max turns must be at least 1", true);
     opts.maxTurns = cast(uint) n;
+    if (goal !is null)
+        goal.previousMaxTurns = 0;
     return CommandOutcome(format("max turns set to %s", n));
 }
 
@@ -735,6 +764,8 @@ private string clearConversation(ref ChatMessage[] messages, ref ToolContext ctx
         ctx.todo.items = null;
     if (ctx.snapshot !is null)
         ctx.snapshot.reset();
+    if (ctx.goal !is null)
+        ctx.goal.reset();
     if (ctx.tracker !is null)
         ctx.tracker.reset();
     clearContinue(ctx.baseDir);
@@ -743,6 +774,85 @@ private string clearConversation(ref ChatMessage[] messages, ref ToolContext ctx
         stdout.writeln(hintLine(format("[loops] cancelled %s", cancelled),
             colorFor(stdout)));
     return format("context cleared (%s messages removed)", dropped);
+}
+
+/++
+The deterministic goal recap a compaction leaves behind, so an objective
+survives the turns that carried it. Empty when the session has no goal,
+which is what the callers pass on to mean "splice nothing".
++/
+private string goalRecapOf(const ToolContext ctx)
+{
+    GoalState goal = goalOf(ctx);
+    return goal is null ? "" : goal.recapText();
+}
+
+/++
+A launch raises the default turn cap so a goal has the room to run in;
+the cap it replaced comes back when the goal ends. A cap the user chose
+for themselves is never touched.
++/
+private void raiseGoalTurnCap(ref CliOptions opts, GoalState goal)
+{
+    if (goal is null || goal.previousMaxTurns || opts.maxTurns != defaultMaxTurns)
+        return;
+    goal.previousMaxTurns = opts.maxTurns;
+    opts.maxTurns = goalDefaultMaxTurns;
+}
+
+/++
+What one successful call cost the goal: the tokens it pushed past the
+provider's cache, and the wall clock it took. A gateway that reports no
+usage falls back to the byte estimate the gauge uses, so a budget still
+moves. Charging is always an estimate — the provider never reports a
+goal's share of a prompt — and the record says as much.
++/
+private void chargeGoal(GoalState goal, const ChatReply reply,
+    const Duration elapsed, const ChatMessage[] messages)
+{
+    if (goal is null)
+        return;
+    const long prompt = reply.promptTokens ? reply.promptTokens
+        : cast(long)(estimateBytes(messages) / bytesPerToken);
+    const long used = prompt > reply.cachedTokens
+        ? prompt - reply.cachedTokens : 0;
+    goal.account(used, elapsed.total!"msecs" / 1000.0);
+}
+
+/++
+The cap an isolated fork runs under: a goal's raised cap belongs to the
+goal's own run, so a side question or a loop iteration goes back to the
+one it replaced. Forks get their own empty goal state and no goal tool,
+so nothing in here can spend or close the session's objective.
++/
+private uint forkMaxTurns(const CliOptions opts, const ToolContext ctx)
+{
+    GoalState goal = goalOf(ctx);
+    return goal !is null && goal.previousMaxTurns
+        ? goal.previousMaxTurns : opts.maxTurns;
+}
+
+/++
+The goal tool and the raised turn cap come back off as soon as nothing
+is in flight: no goal left, or one the model completed. Runs after every
+turn, after /clear, and after /goal clear; a goal still asking for work
+leaves both exactly as they are.
++/
+private void teardownGoal(ref JSONValue schemas, ref CliOptions opts,
+    ToolContext ctx)
+{
+    GoalState goal = goalOf(ctx);
+    if (goal is null)
+        return;
+    const rec = goal.current;
+    if (rec !is null && rec.status != GoalStatus.complete)
+        return;
+    setGoalTool(schemas, false);
+    if (goal.previousMaxTurns)
+    {
+        opts.maxTurns = goal.previousMaxTurns;
+        goal.previousMaxTurns = 0;
+    }
 }
 
 /++
@@ -850,7 +960,7 @@ private CommandOutcome compactCommand(const(string) arg, ref ChatMessage[] messa
         => summarizeExcerpt(summarizer, text);
     const fallback = ctx.summaries !is null ? ctx.summaries.fullSummary() : null;
     const report = compactHistory(messages, arg.strip == compactDropFlag,
-            summarize, fallback);
+            summarize, fallback, goalRecapOf(ctx));
     if (ctx.snapshot !is null)
         ctx.snapshot.invalidateIndexCheckpoint();
     return CommandOutcome(report);
@@ -887,10 +997,23 @@ private string statusText(const Provider provider, const ChatMessage[] messages,
         format("mode: files=%s  commands=%s", filesModeName(opts.filesMode),
             opts.commands.length ? opts.commands : commandsAll),
     ];
+    // The goal sits with the other session state, its full block
+    // underneath when one is live.
+    GoalState goal = goalOf(ctx);
+    const goalLine = goal is null ? "" : goal.summaryLine();
+    const goalBlock = goal !is null && goal.current !is null
+        ? goal.statusBlock() : "";
+    if (goalLine.length)
+        lines ~= goalLine;
     if (ctx.summaries !is null && ctx.summaries.entries.length)
         lines ~= format("checkpoints: %s", ctx.summaries.entries.length);
     if (ctx.loops.length)
         lines ~= format("loops: %s active", ctx.loops.length);
+    if (goalBlock.length)
+    {
+        lines ~= "";
+        lines ~= goalBlock;
+    }
     return lines.join("\n");
 }
 
@@ -1087,6 +1210,9 @@ int main(string[] args)
     // request pruning never drops the scratchpad or the checklist.
     ctx.thinking = new ThinkingState;
     ctx.todo = new TodoState;
+    // The goal is session state too: what the run is driving at, and what
+    // it has spent on it. Isolated forks carry a fresh empty one.
+    ctx.goal = new GoalState;
     // view_image parks its payload here; the loop attaches it after the
     // batch that loaded it.
     ctx.images = new ImageStash;
@@ -1357,8 +1483,8 @@ int main(string[] args)
         {
             // The idle prompt's deadline passed: what is due fires here,
             // between commands, and the prompt asks again.
-            if (fireDueLoops(provider, messages, schemas, ctx, opts.maxTurns,
-                    contextBudget, view))
+            if (fireDueLoops(provider, messages, schemas, ctx,
+                    forkMaxTurns(opts, ctx), contextBudget, view))
             {
                 // An iteration was cut short: the interrupt already spoke.
             }
@@ -1416,6 +1542,7 @@ int main(string[] args)
         string label;
         bool skipEcho;
         bool skipMessage; // /continue asks nothing new of the history
+        bool goalLaunch; // a /goal set opens its turn with the start prompt
         // The line as typed is what the echo shows; a turn that runs on
         // another prompt still answers to the line that asked for it.
         const typed = question;
@@ -1494,8 +1621,10 @@ int main(string[] args)
             interruptRequested = false; // an interrupt spent last turn is not owed
             ctrlCArmed = false; // a submitted line disarms Ctrl-C
             const answer = runInitPasses(parsed.cmdArg, provider, messages,
-                schemas, ctx, opts.maxTurns, view, contextBudget,
-                &reloadInstructions);
+                schemas, ctx, forkMaxTurns(opts, ctx), view,
+                contextBudget, &reloadInstructions);
+            // /init clears the conversation, and the goal went with it.
+            teardownGoal(schemas, opts, ctx);
             if (answer.length)
                 stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
             continue;
@@ -1517,13 +1646,23 @@ int main(string[] args)
             interruptRequested = false; // a line submitted starts clean
             ctrlCArmed = false;
             runSideTurn(provider, messages, parsed.cmdArg, schemas, ctx,
-                opts.maxTurns, contextBudget, view.cleanThinking);
+                forkMaxTurns(opts, ctx), contextBudget, view.cleanThinking);
             continue;
         }
         else if (parsed.isCommand && parsed.cmd == continueCommand)
         {
             // The history already holds the ask; the loop runs it again
-            // with no new message in the way.
+            // with no new message in the way. A paused goal comes back
+            // with it, and a continuation the model answered with plain
+            // text gets one more chance to act on.
+            GoalState goal = goalOf(ctx);
+            if (goal !is null)
+            {
+                const rec = goal.current;
+                if (rec !is null && rec.status == GoalStatus.paused)
+                    goal.resume();
+                goal.rearmContinuation();
+            }
             stdout.writeln(hintLine("continuing agent loop...",
                 colorFor(stdout)));
             label = continueHistoryLabel;
@@ -1582,7 +1721,7 @@ int main(string[] args)
             interruptRequested = false; // the line submitted starts clean
             ctrlCArmed = false;
             if (fireLoopIteration(reg, provider, messages, schemas, ctx,
-                    opts.maxTurns, contextBudget, view))
+                    forkMaxTurns(opts, ctx), contextBudget, view))
             {
                 // The first iteration was cut short: Ctrl-C already spoke.
             }
@@ -1591,14 +1730,21 @@ int main(string[] args)
         else if (parsed.isCommand)
         {
             const outcome = runCommand(parsed, provider, messages, schemas,
-                ctx, opts, view, contextBudget, profiles, revert);
+                ctx, opts, view, contextBudget, profiles, revert, false);
             if (outcome.text.length)
             {
-                const failed = outcome.isError;
-                auto sink = failed ? stderr : stdout;
-                sink.writeln(failed
-                    ? errorBlock(outcome.text, colorFor(sink))
-                    : answerBlock(outcome.text, colorFor(sink)));
+                // A launch states what it set as a note: the answer of
+                // the turn that follows is the session's answer.
+                if (outcome.launch)
+                    stdout.writeln(hintLine(outcome.text, colorFor(stdout)));
+                else
+                {
+                    const failed = outcome.isError;
+                    auto sink = failed ? stderr : stdout;
+                    sink.writeln(failed
+                        ? errorBlock(outcome.text, colorFor(sink))
+                        : answerBlock(outcome.text, colorFor(sink)));
+                }
             }
             if (outcome.stop)
             {
@@ -1608,7 +1754,16 @@ int main(string[] args)
                     writeContinue(ctx.baseDir, messages);
                 return 0;
             }
-            continue;
+            if (!outcome.launch)
+                continue;
+            // A goal was set: its tool joins the list, the turn cap goes
+            // up, and the start prompt is the question this turn answers.
+            setGoalTool(schemas, true);
+            raiseGoalTurnCap(opts, goalOf(ctx));
+            question = goalOf(ctx).startPrompt();
+            label = outcome.historyLabel.length
+                ? outcome.historyLabel : goalCommand;
+            goalLaunch = true;
         }
         if (!skipEcho && !echoedOnStdout)
             stdout.writeln(promptEcho(typed, colorFor(stdout)));
@@ -1620,7 +1775,7 @@ int main(string[] args)
         try
         {
             auto answer = runTurns(provider, messages, schemas, ctx,
-                opts.maxTurns, contextBudget, view);
+                opts.maxTurns, contextBudget, view, LoopExtras.init, goalLaunch);
             if (answer.length)
             {
                 stdout.writeln(answerBlock(answer, colorFor(stdout), stdout));
@@ -1642,6 +1797,9 @@ int main(string[] args)
             else
                 stderr.writeln(errorBlock("error: " ~ e.msg, colorFor(stderr)));
         }
+        // Whatever the turn did with the goal, its tool and the turn cap
+        // it raised come back off the moment nothing is in flight.
+        teardownGoal(schemas, opts, ctx);
     }
 }
 
@@ -1741,7 +1899,9 @@ private int runInputScript(const(string) text, ref Provider provider,
             // the same rule: only the last answer reaches the pipe, and a
             // run that answered nothing ends the script.
             const answer = runInitPasses(parsed.cmdArg, provider, messages,
-                schemas, ctx, opts.maxTurns, view, contextBudget, reloadPrompt);
+                schemas, ctx, forkMaxTurns(opts, ctx), view,
+                contextBudget, reloadPrompt);
+            teardownGoal(schemas, opts, ctx); // /init cleared the goal too
             if (!answer.length)
             {
                 exhausted = true;
@@ -1771,7 +1931,7 @@ private int runInputScript(const(string) text, ref Provider provider,
                 continue;
             }
             const outcome = runCommand(parsed, provider, messages, schemas,
-                ctx, opts, view, contextBudget, profiles, revert);
+                ctx, opts, view, contextBudget, profiles, revert, true);
             // An answer here is the step's visible output: kept, not printed,
             // until the script has run out of lines.
             if (outcome.text.length)
@@ -1795,6 +1955,7 @@ private int runInputScript(const(string) text, ref Provider provider,
             view.error("error: " ~ e.msg); // the rest of the script is skipped
             return 1;
         }
+        teardownGoal(schemas, opts, ctx);
         if (!answer.length)
         {
             writeContinue(ctx.baseDir, messages); // turn cap: no answer
@@ -1873,15 +2034,32 @@ running. Every request is first sized to contextBudget; what one
 request holds back is still history for the next. Progress goes to the
 view (a left bar on intermediate text); the final answer is returned
 unprinted, or empty when the cap hit first.
+
+An active goal keeps the loop going: every call is charged to it, the
+last turn it gets says so first, and a reply that stops without calling
+a tool earns one more nudge — a wrap-up instead once the budget is gone.
+`goalLaunch` marks the turn that opens on a goal's start prompt, so a
+model that answers it with plain text is left alone rather than nudged
+into the same text again.
 +/
 private string runTurns(ref Provider provider, ref ChatMessage[] messages,
     JSONValue schemas, const ToolContext ctx, uint maxTurns,
-    size_t contextBudget, TurnView view, LoopExtras extras = LoopExtras.init)
+    size_t contextBudget, TurnView view, LoopExtras extras = LoopExtras.init,
+    const bool goalLaunch = false)
 {
     // A $skill-name in the newest user message activates its skills as a
     // synthetic tool-call turn before the model sees the request.
     injectSkillMentions(messages, ctx.skills);
     LoopGuard guard;
+    GoalState goal = goalOf(ctx);
+    // A new user message is a scope boundary: a goal the model stalled
+    // on gets to try again on this one.
+    if (goal !is null && messages.length && messages[$ - 1].role == "user")
+        goal.rearmContinuation();
+    // A launch opens on the start prompt, so a first reply with no tool
+    // call is the model declining to start rather than finishing.
+    bool continuationPending = goalLaunch;
+    string finalAttemptFor; /// goal the last-turn prompt was injected for
     foreach (turn; 0 .. maxTurns)
     {
         if (interruptRequested || extras.cancelled())
@@ -1892,6 +2070,22 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             // cancel flag stops the same way when its watcher raises it.
             debug stderr.writeln("[debug] interrupt stops the turn");
             throw new Exception("interrupted");
+        }
+        // The turn a goal gets last says so before the model spends it,
+        // once per goal however many runs reach the cap.
+        if (goal !is null)
+        {
+            goal.turnStarted();
+            const rec = goal.current;
+            if (turn + 1 == maxTurns && rec !is null
+                    && (rec.status == GoalStatus.active
+                        || rec.status == GoalStatus.budgetLimited)
+                    && finalAttemptFor != rec.goalId)
+            {
+                messages ~= userChatMessage(
+                        goal.finalAttemptPrompt(maxTurns));
+                finalAttemptFor = rec.goalId;
+            }
         }
         injectSnapshotHistory(messages, snapshotOf(ctx));
         view.line(turnRule(turn + 1, estimateBytes(messages) / bytesPerToken,
@@ -1907,13 +2101,53 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             spinner.start(format("Thinking (turn %s/%s)", turn + 1, maxTurns));
         const summaryFallback = ctx.summaries !is null
             ? ctx.summaries.fullSummary() : null;
+        auto requestWatch = StopWatch(AutoStart.yes);
         auto reply = chatWithRetry(provider, messages, schemas, contextBudget,
-            summaryFallback, view);
+            summaryFallback, goalRecapOf(ctx), view);
+        chargeGoal(goal, reply, requestWatch.peek, messages);
         reply.content = view.cleanThinking ? sanitizeThinking(reply.content) : stripLeakedHeads(
             reply.content);
 
         if (reply.toolCalls.length == 0)
         {
+            // The goal keeps the loop going while turns remain: a budget
+            // that ran out asks for a wrap-up once, an active goal asks
+            // for the next step until the model stops answering with
+            // plain text or says it cannot go on.
+            string nudge;
+            string nudgeKind;
+            if (goal !is null && turn + 1 < maxTurns)
+            {
+                const rec = goal.current;
+                if (rec !is null && rec.status == GoalStatus.budgetLimited
+                        && goal.budgetLimitReportedGoalId != rec.goalId)
+                {
+                    nudgeKind = "budget_limit";
+                    nudge = goal.budgetLimitPrompt();
+                    goal.budgetLimitReportedGoalId = rec.goalId;
+                }
+                else if (rec !is null && rec.status == GoalStatus.active
+                        && !goal.continuationSuppressed && !continuationPending)
+                {
+                    nudgeKind = "continuation";
+                    nudge = goal.continuationPrompt();
+                }
+                if (nudge.length)
+                    goal.recordNextStep(reply.content);
+            }
+            if (nudge.length)
+            {
+                messages ~= assistantChatMessage(reply.content);
+                messages ~= userChatMessage(nudge);
+                continuationPending = nudgeKind == "continuation";
+                continue;
+            }
+            // A continuation that came back as plain text is the model
+            // saying it is done talking: asking again would loop on it.
+            if (goal !is null && continuationPending)
+                goal.continuationSuppressed = true;
+            if (goal !is null && reply.content.length)
+                goal.recordBlocker(reply.content);
             messages ~= assistantChatMessage(reply.content);
             return reply.content; // caller prints, per its stream
         }
@@ -1928,7 +2162,11 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
             assistant.toolCalls ~= ChatMessageToolCall(call.id,
                 ChatMessageFunctionCall(call.name, call.arguments));
         messages ~= assistant;
+        // These calls asked for work, so whatever the reply to the last
+        // nudge said, this one is not a decline to act.
+        continuationPending = false;
 
+        bool goalCompleted; /// the model closed the goal with its tool
         foreach (call; reply.toolCalls)
         {
             // A restricted context refuses anything outside its list even
@@ -1948,7 +2186,15 @@ private string runTurns(ref Provider provider, ref ChatMessage[] messages,
                 snapshotOf(ctx).markDirty(call.name);
             view.toolResult(call.name, elapsed.peek, result);
             messages ~= toolChatMessage(call.name, result, call.id);
+            if (call.name == completeGoalTool && goal !is null
+                    && !result.startsWith("error: "))
+            {
+                const rec = goal.current;
+                goalCompleted = rec !is null && rec.status == GoalStatus.complete;
+            }
         }
+        if (goalCompleted)
+            return goalCompletedText;
         injectImages(messages, imageStashOf(ctx));
         checkpointTurn(provider, ctx, messages);
         if (interruptRequested || extras.cancelled()) // the summarize call swallows its own abort
@@ -1998,6 +2244,11 @@ private void runSideTurn(ref Provider provider, ref ChatMessage[] messages,
     ctx.images = new ImageStash;
     // Rolling summaries belong to the session, not to a discarded turn.
     ctx.summaries = null;
+    // The goal belongs to the session too: a side question runs on a
+    // copy with none, so it can neither spend the budget nor close the
+    // objective, and its tool list says so.
+    ctx.goal = new GoalState;
+    setGoalTool(schemas, false);
     ctx.messagesBox = boxAddressOf(side);
     try
     {
@@ -2050,6 +2301,10 @@ private IterationResult runLoopIteration(ref Provider provider,
     ctx.images = new ImageStash;
     // The rolling summaries stay: a loop's compaction state carries from
     // one iteration to the next, and only a /btw fork drops it.
+    // A fresh goal the way every other fork state starts over: an
+    // iteration neither sees the session's objective nor spends it.
+    ctx.goal = new GoalState;
+    setGoalTool(schemas, false);
     ctx.messagesBox = boxAddressOf(side);
     IterationResult result;
     auto exhausted = new bool;
@@ -2242,7 +2497,7 @@ private void runLoopScript(ref Provider provider, ref ChatMessage[] messages,
         stderr.writeln(hintLine(format("[loop iter %s - %s] running: %s",
             iteration, timeLabel(), preview), colorFor(stderr)));
         const got = runLoopIteration(provider, messages, plan.prompt, schemas,
-            ctx, opts.maxTurns, contextBudget, view);
+            ctx, forkMaxTurns(opts, ctx), contextBudget, view);
         if (got.interrupted)
         {
             const now = MonoTime.currTime;
@@ -2548,12 +2803,14 @@ the session actually kept.
 +/
 private bool condenseOverflow(ref Provider provider, ChatMessage[] messages,
     size_t contextBudget, const FittedRequest refused,
-    const(string) summaryFallback, out FittedRequest condensed)
+    const(string) summaryFallback, const(string) goalRecap,
+    out FittedRequest condensed)
 {
     Provider summarizer = provider;
     string delegate(const(string)) summarizeRecap =
         (const(string) text) => summarizeExcerpt(summarizer, text);
-    auto kept = dropMiddleTurns(messages, summarizeRecap, summaryFallback);
+    auto kept = dropMiddleTurns(messages, summarizeRecap, summaryFallback,
+        goalRecap);
     if (kept is null)
         return false;
     condensed = fitRequest(kept, contextBudget);
@@ -2572,7 +2829,7 @@ nothing left to cut, so the refusal surfaces instead of being repeated.
 +/
 private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
     JSONValue schemas, size_t contextBudget, const(string) summaryFallback,
-    TurnView view)
+    const(string) goalRecap, TurnView view)
 {
     void report(const FittedRequest fitted)
     {
@@ -2619,7 +2876,7 @@ private ChatReply chatWithRetry(ref Provider provider, ChatMessage[] messages,
         FittedRequest condensed;
         if (looksLikeContextOverflow(e.msg)
                 && condenseOverflow(provider, messages, contextBudget,
-                    request, summaryFallback, condensed)
+                    request, summaryFallback, goalRecap, condensed)
                 && !interruptRequested) // the summarize call swallows its abort
         {
             view.context(

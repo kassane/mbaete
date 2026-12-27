@@ -13,6 +13,7 @@ sources, docs or comments). Core-loop parity first: agent loop, provider client,
 ## Toolchain
 - LDC only here: `ldc2 1.43.0` (DMD frontend 2.113.0, LLVM 22.1.8) with `ldmd2`/`rdmd`, and `dub 1.42.0`, at `~/.dlang/ldc2-1.43.0/ldc2-1.43.0-linux-x86_64/bin`. dmd and gdc are not installed.
 - `ldc2 -of=` does not expand `~`; it silently writes a literal path. Always pass absolute output paths.
+- LDC 1.43 poisons uninitialized floating-point fields with NaN (`0x7ff8…`); every new float field needs an explicit `= 0`.
 - dub.json already pins seven `--preview=` flags for ldc (`safer`, `dip1000`, `rvaluerefparam`, `in`, `fieldwise`, `systemVariables`, `fixImmutableConv`); build output lands in `build/mbaete`.
 
 ## Commands (verified on this machine)
@@ -172,6 +173,28 @@ Dub packages where available: `openai-d` (provider HTTP/streaming), `toml` (conf
 - `view_image` -> `source/tools.d` (+ `source/app.d`, `source/provider.d`): resolve like any read, refuse a non-image extension against the MIME map (png/jpg/jpeg/gif/webp/bmp), empty and >20MB files, then park a base64 data URL on `ToolContext.images`; the loop folds a batch's stash into the history as one `[image]` user turn (questions joined, or the describe default) and clears it. `read_file` on an image names view_image instead of the binary check; a request-shaped refusal (400/422) with images attached strips the payload once and resends the same view — a pending image is replaced by the explanation first, a 413 stays with the context sizing; requests carrying image content bypass the response cache so no base64 lands in the DB
 - `snapshot.py` -> `source/snapshot.d`: save/restore/cancel/status on a `SnapshotState`; explicit checkpoints key off a tool_call_id marker in the history (sibling results of the same batch are skipped), implicit boundaries are the newest user message or prior restore; non-read-only tools dirty the scope and restore is refused unless forced (the 11 read-only names include view_image/decide for forward compat); the splice runs through a boxed message array (`ToolContext.messagesBox`, escaped via a `@trusted` boxAddressOf in app.d since -preview=safer bans `&local`); the restore's own tool-result message carries the id so the next scope skips past it (the recap itself carries none, since strict providers reject an assistant message with tool_call_id and no tool_calls); history capped at 10 entries, summaries trimmed to 1200 chars for prompt injection under a 6000-char budget, cached until the next restore; the REPL commands ride the same state -- `/save` pins by message count with a generation guard (`saveAtIndex`), `/restore` collapses through a model recap delegate that runs on a by-value provider copy (512 tokens, temperature 0, excerpt capped at 8000 chars, any failure falls back to the placeholder line), `/unsave` cancels and reads the label back off the JSON answer
 - command tools (`run_command`/`run_shell_command`/`run_python`) -> `source/command.d`: normalize rules (argv passes, a JSON-stringified argv string parses back, a plain string runs under the shell in full mode or splits into argv when it has no shell metacharacters, otherwise the Wrong/Right refusal), whitelist/unrestricted PATH resolution (`resolveCommands` refuses a workspace-local executable), hand-rolled fork/setsid/execv child with a CLOEXEC exec-error pipe, poll-deadline capture with escape strip -> CR collapse -> control strip, 1MB retained cap spilling through `mcp.saveLargeOutput`, background slot cap 8 with lazy `WNOHANG` reap, timeout tree-kill `kill(-pid, SIGKILL)`; `--commands all|none|<list>` in `cli.d` (`ask` -> CliError), availability gates + mode-conditional schemas + aliases in `tools.d`, storm window in `loopguard.d`; deviations: no net_jail, command policy/approval or cancellation, no venv PATH stripping, no `tool_meta` exit-code trace, run_python gated on unrestricted only (the reference also wants a python interpreter and a >=100k context), no cursor-emulation terminal (the capture truncates on raw retained bytes instead); `/copy` rides the same file: `copyToClipboard` tries pbcopy, then wl-copy, then xclip through a piped child with a 5s deadline and tree-kill on timeout
+- `goal.py` -> `source/goal.d` (`GoalState` on `ToolContext.goal`,
+  reached through `goalOf`'s const cast: `GoalRecord` + `toJson`, the
+  four prompts, `recapText`, `summaryLine`/`statusBlock`,
+  `budgetGateDecision`, the `complete_goal` handler and `handleGoal`,
+  which parses one `/goal` argument against `goalLocalSubcommands` and
+  returns a `GoalOutcome`; the six recap spellings sit in
+  `droppableUserPrefixes` in `source/context.d` so `dropMiddleTurns`
+  keeps a recap of what the dropped middle was working toward). The
+  loop side is in `source/app.d`: `raiseGoalTurnCap` lifts 200 to 500
+  once per goal and `teardownGoal` gives it back (`/extend` clears the
+  saved cap so the user's own stands), `chargeGoal` bills every request
+  `prompt_tokens - cached_tokens` with a byte estimate when the gateway
+  reports no usage (`estimated = true`, the values arriving through
+  `optField` in `source/provider.d`), and `runTurns` rearms continuation
+  on a new user message, spends the last turn on a final-attempt
+  prompt, nudges a tool-less reply once per goal (budget wrap-up first,
+  continuation after, a second plain-text reply recorded as the
+  blocker), and answers `Goal completed.` when the tool closes it.
+  `source/tools.d` gates every call once the budget is gone to the
+  allowlist plus `complete_goal`, `setGoalTool` puts that tool on the
+  session's one schema list, and `/btw` and loop forks start with a
+  fresh goal and no goal tool.
 - Deferred tools: trash fcntl locks (single-threaded REPL for now)
 
 ## Working rules
